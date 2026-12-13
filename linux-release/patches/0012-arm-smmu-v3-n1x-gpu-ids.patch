@@ -1,0 +1,22 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] iommu/arm-smmu-v3: force DMA domain for NVIDIA N1X GB20B iGPU IDs
+
+NVIDIA N1X laptops expose GB20B iGPU PCI IDs 0x2E03 (Surface Laptop Ultra),
+0x2E06 (ProArt P16), and 0x2E13 in addition to GB10 0x2E12. Force
+IOMMU_DOMAIN_DMA on arm-smmu-v3 for all of them.
+---
+
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -3885,6 +3885,11 @@
+ 		if (IS_HISI_PTT_DEVICE(pdev))
+ 			return IOMMU_DOMAIN_IDENTITY;
+ 
++		if (pdev->vendor == PCI_VENDOR_ID_NVIDIA &&
++		    (pdev->device == 0x2E12 || pdev->device == 0x2E03 ||
++		     pdev->device == 0x2E06 || pdev->device == 0x2E13))
++			return IOMMU_DOMAIN_DMA;
++
+ 		/*
+ 		 * ASPEED BMC devices behind an AST1150 PCIe-to-PCI bridge
+ 		 * receive DMA from BMC firmware using host physical addresses

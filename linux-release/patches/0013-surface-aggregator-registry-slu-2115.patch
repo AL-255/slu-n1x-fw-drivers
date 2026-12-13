@@ -1,0 +1,42 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] platform/surface: aggregator_registry: add Microsoft Surface Laptop Ultra (MSHW0733)
+
+Microsoft Surface Laptop Ultra (SKU 2115, NVIDIA N1X) exposes its SAM
+integration hub as ACPI MSHW0733 alongside the Serial Hub MSHW0084 on COM3.
+Keyboard and touchpad are I2C-HID on I2C3, while SAM provides AC, main
+battery, performance profile, fan speed, thermal sensors, and UCM/UCSI.
+---
+ drivers/platform/surface/surface_aggregator_registry.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+--- a/drivers/platform/surface/surface_aggregator_registry.c
++++ b/drivers/platform/surface/surface_aggregator_registry.c
+@@ -293,6 +293,18 @@ static const struct software_node *ssam_node_group_sl6[] = {
+ 	NULL,
+ };
+ 
++/* Devices for Surface Laptop Ultra (N1X / MSHW0733). */
++static const struct software_node *ssam_node_group_slu[] = {
++	&ssam_node_root,
++	&ssam_node_bat_ac,
++	&ssam_node_bat_main,
++	&ssam_node_tmp_perf_profile_with_fan,
++	&ssam_node_tmp_sensors,
++	&ssam_node_fan_speed,
++	&ssam_node_hid_sam_ucm_ucsi,
++	NULL,
++};
++
+ /* Devices for Surface Laptop 7. */
+ static const struct software_node *ssam_node_group_sl7[] = {
+ 	&ssam_node_root,
+@@ -475,6 +487,9 @@ static const struct acpi_device_id ssam_platform_hub_acpi_match[] = {
+ 	/* Surface Laptop 6 */
+ 	{ "MSHW0530", (unsigned long)ssam_node_group_sl6 },
+ 
++	/* Surface Laptop Ultra (N1X) */
++	{ "MSHW0733", (unsigned long)ssam_node_group_slu },
++
+ 	/* Surface Laptop Go 1 */
+ 	{ "MSHW0118", (unsigned long)ssam_node_group_slg1 },
+ 

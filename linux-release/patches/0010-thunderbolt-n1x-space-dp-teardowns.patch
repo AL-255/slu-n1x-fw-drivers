@@ -1,0 +1,99 @@
+From: Ryan Hughes <ryan@heyoodle.com>
+Subject: [PATCH] thunderbolt: space out the NVIDIA N1x DP tunnel teardowns
+
+Unplugging a dock with two monitors tears down both DP tunnels within a few
+milliseconds, dropping HPD on both DP IN adapters at once. Add a quirk for the
+N1x host router that waits dp_teardown_delay (default 100 ms) between DP tunnel
+teardowns. (Rebased cleanly onto post-0009 NV-Kernels 26.04_linux-nvidia-bos.)
+---
+
+--- a/drivers/thunderbolt/quirks.c
++++ b/drivers/thunderbolt/quirks.c
+@@ -39,6 +39,12 @@
+ 	tb_sw_dbg(sw, "retrying DP IN adapters after DPRX failures\n");
+ }
+ 
++static void quirk_dp_teardown_delay(struct tb_switch *sw)
++{
++	sw->quirks |= QUIRK_DP_TEARDOWN_DELAY;
++	tb_sw_dbg(sw, "spacing out DP tunnel teardowns\n");
++}
++
+ static void quirk_usb3_maximum_bandwidth(struct tb_switch *sw)
+ {
+ 	struct tb_port *port;
+@@ -141,6 +147,13 @@
+ 	 * would leave them unused until the router is reset.
+ 	 */
+ 	{ 0x0955, 0x1372, 0x0000, 0x0000, quirk_dp_in_retry },
++	/*
++	 * When a dock with two monitors is unplugged, the N1x GPU firmware
++	 * misses the second of two HPD drops that arrive within a few
++	 * milliseconds and keeps reporting that monitor as connected until
++	 * the next system sleep, so it cannot be used again after a replug.
++	 */
++	{ 0x0955, 0x1372, 0x0000, 0x0000, quirk_dp_teardown_delay },
+ };
+ 
+ /**
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -51,7 +51,16 @@
+ 		"threshold (Mb/s) when to Gen 4 switch link symmetry. 0 disables. (default: "
+ 		__MODULE_STRING(TB_ASYM_THRESHOLD) ")");
+ 
++#define TB_DP_TEARDOWN_DELAY	100	/* ms */
++
++static unsigned int dp_teardown_delay = TB_DP_TEARDOWN_DELAY;
++module_param(dp_teardown_delay, uint, 0644);
++MODULE_PARM_DESC(dp_teardown_delay,
++		"delay (ms) between DP tunnel teardowns on routers that need it (default: "
++		__MODULE_STRING(TB_DP_TEARDOWN_DELAY) ")");
++
+ /**
++
+  * struct tb_cm - Simple Thunderbolt connection manager
+  * @tunnel_list: List of active tunnels
+  * @dp_resources: List of available DP resources for DP tunneling
+@@ -1804,10 +1813,28 @@
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 	struct tb_tunnel *tunnel;
+ 	struct tb_tunnel *n;
++	bool dp_freed = false;
+ 
+ 	list_for_each_entry_safe(tunnel, n, &tcm->tunnel_list, list) {
+-		if (tb_tunnel_is_invalid(tunnel))
+-			tb_deactivate_and_free_tunnel(tunnel);
++		if (!tb_tunnel_is_invalid(tunnel))
++			continue;
++
++		/*
++		 * Tearing down a DP tunnel drops HPD towards the graphics
++		 * driver. Some GPUs miss one of two drops that arrive
++		 * together, so give them time to handle each.
++		 */
++		if (tb_tunnel_is_dp(tunnel)) {
++			if (dp_freed &&
++			    tb->root_switch->quirks & QUIRK_DP_TEARDOWN_DELAY) {
++				tb_tunnel_dbg(tunnel, "waiting %u ms before tearing down\n",
++					      dp_teardown_delay);
++				msleep(dp_teardown_delay);
++			}
++			dp_freed = true;
++		}
++
++		tb_deactivate_and_free_tunnel(tunnel);
+ 	}
+ }
+ 
+--- a/drivers/thunderbolt/tb.h
++++ b/drivers/thunderbolt/tb.h
+@@ -30,6 +30,8 @@
+ #define QUIRK_NO_SYSTEM_SLEEP				BIT(3)
+ /* DP IN adapters never report hotplug, so retry them after a DPRX failure */
+ #define QUIRK_DP_IN_RETRY				BIT(4)
++/* GPU misses one of two HPD drops that arrive together, so space them out */
++#define QUIRK_DP_TEARDOWN_DELAY				BIT(5)
+ 
+ /**
+  * struct tb_nvm - Structure holding NVM information

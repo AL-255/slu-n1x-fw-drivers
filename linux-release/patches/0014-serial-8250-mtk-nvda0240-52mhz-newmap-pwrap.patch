@@ -1,0 +1,107 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] serial: 8250_mtk: support ACPI NVDA0240 (52 MHz, NEW_MAP HW flow control, pwrap)
+
+Surface Laptop Ultra attaches the Surface System Aggregator Module (SAM) on
+ACPI UART NVDA0240 (\_SB.UAR3). Probe its power_wrap handle, use the 52 MHz
+UART clock, disable RATE_FIX for ACPI instances, and program hardware flow
+control via MTK NEW_MAP (FEATURE_SEL=1, EFR_NEW) instead of LCR=0xBF.
+---
+
+--- a/drivers/tty/serial/8250/8250_mtk.c
++++ b/drivers/tty/serial/8250/8250_mtk.c
+@@ -6,7 +6,11 @@
+  * Author: Matthias Brugger <matthias.bgg@gmail.com>
+  */
+ #include <linux/clk.h>
++#include <linux/acpi.h>
+ #include <linux/io.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#define NVDA0240_UART_CLK_HZ	(52 * HZ_PER_MHZ)
+ #include <linux/module.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_platform.h>
+@@ -34,6 +38,8 @@
+ #define MTK_UART_FRACDIV_L	0x15	/* Fractional divider LSB address */
+ #define MTK_UART_FRACDIV_M	0x16	/* Fractional divider MSB address */
+ #define MTK_UART_DEBUG0	0x18
++#define MTK_UART_EFR_NEW	0x26	/* EFR in NEW_MAP mode (0x98) */
++#define MTK_UART_FEATURE_SEL	0x27	/* Feature Select / NEW_MAP (0x9C) */
+ #define MTK_UART_IER_XOFFI	0x20	/* Enable XOFF character interrupt */
+ #define MTK_UART_IER_RTSI	0x40	/* Enable RTS Modem status interrupt */
+ #define MTK_UART_IER_CTSI	0x80	/* Enable CTS Modem status interrupt */
+@@ -249,6 +255,34 @@
+ 	/* Port locked to synchronize UART_IER access against the console. */
+ 	lockdep_assert_held_once(&port->lock);
+ 
++	if (has_acpi_companion(port->dev)) {
++		u32 efr = serial_in(up, MTK_UART_EFR_NEW);
++
++		serial_out(up, MTK_UART_FEATURE_SEL, 0x01);
++		switch (mode) {
++		case MTK_UART_FC_HW:
++			serial_out(up, MTK_UART_ESCAPE_DAT, MTK_UART_ESCAPE_CHAR);
++			serial_out(up, MTK_UART_ESCAPE_EN, 0x00);
++			efr = (efr & ~(MTK_UART_EFR_HW_FC | MTK_UART_EFR_SW_FC_MASK)) |
++			      MTK_UART_EFR_HW_FC | UART_EFR_ECB;
++			serial_out(up, MTK_UART_EFR_NEW, efr);
++			serial_out(up, UART_MCR, UART_MCR_RTS);
++			mtk8250_disable_intrs(up, MTK_UART_IER_XOFFI);
++			mtk8250_enable_intrs(up, MTK_UART_IER_CTSI | MTK_UART_IER_RTSI);
++			return;
++		case MTK_UART_FC_NONE:
++		default:
++			serial_out(up, MTK_UART_ESCAPE_DAT, MTK_UART_ESCAPE_CHAR);
++			serial_out(up, MTK_UART_ESCAPE_EN, 0x00);
++			efr = (efr & ~(MTK_UART_EFR_HW_FC | MTK_UART_EFR_SW_FC_MASK)) |
++			      UART_EFR_ECB;
++			serial_out(up, MTK_UART_EFR_NEW, efr);
++			mtk8250_disable_intrs(up, MTK_UART_IER_XOFFI |
++				MTK_UART_IER_RTSI | MTK_UART_IER_CTSI);
++			return;
++		}
++	}
++
+ 	serial_out(up, UART_LCR, UART_LCR_CONF_MODE_B);
+ 	serial_out(up, MTK_UART_EFR, UART_EFR_ECB);
+ 	serial_out(up, UART_LCR, lcr);
+@@ -567,18 +601,32 @@
+ 	uart.port.startup = mtk8250_startup;
+ 	uart.port.set_termios = mtk8250_set_termios;
+ 	uart.port.uartclk = clk_get_rate(data->uart_clk);
+-	if (!uart.port.uartclk)
+-		uart.port.uartclk = 26 * HZ_PER_MHZ;
++	if (!uart.port.uartclk) {
++		struct acpi_device *adev = ACPI_COMPANION(&pdev->dev);
++
++		if (adev && !strcmp(acpi_device_hid(adev), "NVDA0240")) {
++			struct acpi_buffer acpi_path = { ACPI_ALLOCATE_BUFFER, NULL };
++
++			if (IS_ENABLED(CONFIG_MTK_POWER_WRAP) &&
++			    ACPI_SUCCESS(acpi_get_name(adev->handle, ACPI_FULL_PATHNAME, &acpi_path))) {
++				void *pwrap = mtk_pwrap_dev_probe(acpi_path.pointer);
++				dev_info(&pdev->dev, "NVDA0240 pwrap probe for %s: %s\n",
++					 (char *)acpi_path.pointer, pwrap ? "ok" : "none");
++				kfree(acpi_path.pointer);
++			}
++			uart.port.uartclk = NVDA0240_UART_CLK_HZ;
++		} else {
++			uart.port.uartclk = 26 * HZ_PER_MHZ;
++		}
++	}
+ #ifdef CONFIG_SERIAL_8250_DMA
+ 	if (data->dma)
+ 		uart.dma = data->dma;
+ #endif
+ 
+-	if (is_of_node(fwnode)) {
+-		/* Disable Rate Fix function */
+-		writel(0x0, uart.port.membase +
+-			(MTK_UART_RATE_FIX << uart.port.regshift));
+-	}
++	/* Disable Rate Fix function (needed for both DT and ACPI NVDA0240) */
++	writel(0x0, uart.port.membase +
++		(MTK_UART_RATE_FIX << uart.port.regshift));
+ 
+ 	platform_set_drvdata(pdev, data);
+ 

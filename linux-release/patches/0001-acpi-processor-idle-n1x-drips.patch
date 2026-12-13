@@ -1,0 +1,22 @@
+From: Ryan Hughes <ryan@heyoodle.com>
+Subject: [PATCH] ACPI: processor_idle: let suspend-to-idle reach the NVIDIA N1x DRIPS state
+
+The N1x's _LPI reports Standby-DRIPS with min_residency=0xFFFFFFFF and an
+exit_latency lower than the package state until \_SB.PEPD.ELST(1) is called.
+Keep min_residency so idle governors never pick DRIPS while active, and add
+DRIPS's wake latency (6610 us) to exit_latency so s2idle reaches Standby-DRIPS.
+(Rebased cleanly onto NVIDIA NV-Kernels 26.04_linux-nvidia-bos.)
+---
+
+--- a/drivers/acpi/processor_idle.c
++++ b/drivers/acpi/processor_idle.c
+@@ -2440,6 +2440,9 @@
+ 		strscpy(state->desc, lpi->desc, CPUIDLE_DESC_LEN);
+ 		state->exit_latency = lpi->wake_latency;
+ 		state->target_residency = lpi->min_residency;
++		/* NVIDIA N1X: Standby-DRIPS masks wake_latency until PEPD.ELST(1) */
++		if (acpi_dev_present("NVDA6210", NULL, -1) && lpi->min_residency == U32_MAX)
++			state->exit_latency += 6610; /* ACPI_N1X_DRIPS_WAKE_LATENCY_US */
+ 		state->exit_latency_ns =
+ 			mul_u32_u32(state->exit_latency, NSEC_PER_USEC);
+ 		state->target_residency_ns =

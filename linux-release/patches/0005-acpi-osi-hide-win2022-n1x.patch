@@ -1,0 +1,121 @@
+From: Ryan Hughes <ryan@heyoodle.com>
+Subject: [PATCH] ACPI: OSI: hide Windows 2022 on NVIDIA N1x laptops (incl. Surface Laptop Ultra)
+
+NVIDIA N1x laptops (Surface Laptop Ultra, Lenovo Pro 9 15N1X11, ASUS ProArt
+P14/P16) hide the SSPM (NVDA8400) or alter ACPI behavior when the OS claims
+Windows 2022. Add DMI quirk entries including Microsoft Surface Laptop Ultra
+and evaluate the DMI blacklist on non-x86 architectures unless acpi_osi= was
+explicitly passed on the kernel command line.
+---
+
+--- a/drivers/acpi/osi.c
++++ b/drivers/acpi/osi.c
+@@ -221,8 +221,11 @@
+ 	}
+ }
+ 
++static bool acpi_osi_cmdline __initdata;
++
+ static int __init osi_setup(char *str)
+ {
++	acpi_osi_cmdline = true;
+ 	if (str && !strcmp("Linux", str))
+ 		acpi_osi_setup_linux(true);
+ 	else if (str && !strcmp("!Linux", str))
+@@ -292,6 +295,22 @@
+ 	return 0;
+ }
+ 
++static int __init dmi_disable_osi_win11_22h2(const struct dmi_system_id *d)
++{
++	pr_notice("DMI detected: %s\n", d->ident);
++	acpi_osi_setup("!Windows 2022");
++
++	return 0;
++}
++
++static int __init dmi_disable_osi_windows(const struct dmi_system_id *d)
++{
++	pr_notice("DMI detected: %s\n", d->ident);
++	acpi_osi_setup("!");
++
++	return 0;
++}
++
+ /*
+  * Linux default _OSI response behavior is determined by this DMI table.
+  *
+@@ -300,6 +319,14 @@
+  */
+ static const struct dmi_system_id acpi_osi_dmi_table[] __initconst = {
+ 	{
++	.callback = dmi_disable_osi_win11_22h2,
++	.ident = "Microsoft Surface Laptop Ultra",
++	.matches = {
++		DMI_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
++		DMI_MATCH(DMI_PRODUCT_NAME, "Microsoft Surface Laptop Ultra"),
++		},
++	},
++	{
+ 	.callback = dmi_disable_osi_vista,
+ 	.ident = "Fujitsu Siemens",
+ 	.matches = {
+@@ -456,6 +483,43 @@
+ 	},
+ 
+ 	/*
++	 * NVIDIA N1x laptops whose firmware hides the SSPM (NVDA8400), and
++	 * every device it powers, from an OS that claims Windows 2022: the
++	 * I2C controllers behind the keyboard and touchpad never power on.
++	 */
++	{
++	.callback = dmi_disable_osi_win11_22h2,
++	.ident = "Lenovo Pro 9 15N1X11",
++	.matches = {
++		    DMI_MATCH(DMI_SYS_VENDOR, "LENOVO"),
++		    DMI_MATCH(DMI_PRODUCT_NAME, "83SS"),
++		},
++	},
++	/*
++	 * ASUS's \MSOS tries "Windows 2022" and then "Windows 2001", so
++	 * without the first it reports Windows XP, and the EC event handler
++	 * sends the brightness and volume hotkeys to ASUS WMI only. With no
++	 * Windows strings at all it falls back to Windows 8.
++	 */
++	{
++	.callback = dmi_disable_osi_windows,
++	.ident = "ASUS ProArt P16 H7607BA",
++	.matches = {
++		    DMI_MATCH(DMI_SYS_VENDOR, "ASUS"),
++		    DMI_MATCH(DMI_PRODUCT_NAME, "H7607BA"),
++		},
++	},
++	/* The ProArt P14 hides the SSPM the same way since BIOS 303. */
++	{
++	.callback = dmi_disable_osi_windows,
++	.ident = "ASUS ProArt P14 H7407BA",
++	.matches = {
++		    DMI_MATCH(DMI_SYS_VENDOR, "ASUS"),
++		    DMI_MATCH(DMI_PRODUCT_NAME, "H7407BA"),
++		},
++	},
++
++	/*
+ 	 * BIOS invocation of _OSI(Linux) is almost always a BIOS bug.
+ 	 * Linux ignores it, except for the machines enumerated below.
+ 	 */
+@@ -494,6 +558,14 @@
+ 
+ int __init acpi_osi_init(void)
+ {
++	/*
++	 * x86 checks the DMI table from early_acpi_osi_init(), before the
++	 * command line is parsed, so acpi_osi= can override what it sets.
++	 * Elsewhere the command line has been parsed by now; let it win.
++	 */
++	if (!IS_ENABLED(CONFIG_X86) && !acpi_osi_cmdline)
++		acpi_osi_dmi_blacklisted();
++
+ 	acpi_install_interface_handler(acpi_osi_handler);
+ 	acpi_osi_setup_late();
+ 

@@ -1,0 +1,58 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] soundwire: mediatek: add Surface Laptop Ultra Link 0 codec topology
+
+Add SoundWire Link 0 machine matching for Surface Laptop Ultra: two Realtek
+RT1320 smart amps (UIDs 0x30/0x32) and one RT721 SDCA codec (UID 0x30) all on
+SoundWire Link 0.
+---
+
+--- a/drivers/soundwire/mediatek/mtk-sdw-mach.c
++++ b/drivers/soundwire/mediatek/mtk-sdw-mach.c
+@@ -381,8 +381,47 @@
+ 	{}
+ };
+ 
++/*
++ * Config 5: Surface Laptop Ultra (N1X): SDW0 = 2x RT1320 (amps, uids 0x30/0x32)
++ * + RT721 (jack/dmic codec, uid 0x30) all on link0 (extra RT718 tolerated).
++ */
++static const struct snd_soc_acpi_adr_device rt1320x2_rt721_l0_adr[] = {
++	{
++		.adr = 0x000030025D132001ull,
++		.num_endpoints = 1,
++		.endpoints = &rt1320_endpoints[0],
++		.name_prefix = "rt1320-1",
++	},
++	{
++		.adr = 0x000032025D132001ull,
++		.num_endpoints = 1,
++		.endpoints = &rt1320_endpoints[1],
++		.name_prefix = "rt1320-2",
++	},
++	{
++		.adr = 0x000030025D072101ull,
++		.num_endpoints = ARRAY_SIZE(rt712_endpoints),
++		.endpoints = rt712_endpoints,
++		.name_prefix = "rt721",
++	},
++};
++
++static const struct snd_soc_acpi_link_adr mtk_sdw_rt1320x2_rt721_l0[] = {
++	{
++		.mask = BIT(0),
++		.num_adr = ARRAY_SIZE(rt1320x2_rt721_l0_adr),
++		.adr_d = rt1320x2_rt721_l0_adr,
++	},
++	{}
++};
++
+ static struct snd_soc_acpi_mach mtk_sdw_machines[] = {
+ 	{
++		.link_mask = BIT(0),
++		.links     = mtk_sdw_rt1320x2_rt721_l0,
++		.drv_name  = "mtk_sdw_mc",
++	},
++	{
+ 		.link_mask = BIT(0) | BIT(1),
+ 		.links     = mtk_sdw_rt1320_l0_rt712_l1,
+ 		.drv_name  = "mtk_sdw_mc",

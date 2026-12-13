@@ -1,0 +1,49 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] input: soc_button_array: register power button only on Surface Laptop Ultra
+
+Microsoft Surface Laptop Ultra exposes MSHW0040 with unpopulated volume GPIOs
+(0x28/0x29) that read continuously asserted, spamming key events and wakeup_count.
+Register only the physical power button (GPIO 0x2E) on this DMI model.
+---
+
+--- a/drivers/input/misc/soc_button_array.c
++++ b/drivers/input/misc/soc_button_array.c
+@@ -435,6 +435,9 @@
+ 			platform_device_unregister(priv->children[i]);
+ }
+ 
++static const struct soc_button_info soc_button_MSHW0040[];
++static const struct soc_button_info soc_button_MSHW0040_slu[];
++
+ static int soc_button_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -454,6 +457,11 @@
+ 
+ 	if (device_data && device_data->button_info) {
+ 		button_info = device_data->button_info;
++		if (button_info == soc_button_MSHW0040 &&
++		    dmi_match(DMI_PRODUCT_NAME, "Microsoft Surface Laptop Ultra")) {
++			dev_info(dev, "Surface Laptop Ultra: enabling power button only on MSHW0040\n");
++			button_info = soc_button_MSHW0040_slu;
++		}
+ 	} else {
+ 		button_info = soc_button_get_button_info(dev);
+ 		if (IS_ERR(button_info))
+@@ -598,6 +606,16 @@
+ 	{ }
+ };
+ 
++/*
++ * Microsoft Surface Laptop Ultra (N1X) exposes MSHW0040 with unpopulated
++ * volume GPIOs (0x28/0x29) that read continuously asserted, spamming auto-repeat
++ * volume events and wakeup_count. Register only the physical power button.
++ */
++static const struct soc_button_info soc_button_MSHW0040_slu[] = {
++	{ "power", 0, EV_KEY, KEY_POWER, false, true, true },
++	{ }
++};
++
+ static const struct soc_device_data soc_device_MSHW0040 = {
+ 	.button_info = soc_button_MSHW0040,
+ 	.check = soc_device_check_MSHW0040,
