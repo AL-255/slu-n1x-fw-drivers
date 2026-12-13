@@ -173,6 +173,7 @@ scripts/config \
     --enable TYPEC_UCSI \
     --enable UCSI_ACPI \
     --enable HID_GENERIC \
+    --enable HID_HAPTIC \
     --enable I2C_HID \
     --enable I2C_HID_ACPI \
     --enable HID_MULTITOUCH \
@@ -289,8 +290,41 @@ UUID=${ROOT_UUID} / ext4 errors=remount-ro 0 1
 EOF
 
 mkdir -p "${MNT}/etc/modules-load.d" "${MNT}/etc/modprobe.d" \
+         "${MNT}/etc/libinput" \
          "${MNT}/etc/systemd/sleep.conf.d" "${MNT}/etc/systemd/logind.conf.d" \
          "${MNT}/etc/systemd/system/getty@tty1.service.d" "${MNT}/usr/local/sbin"
+
+# Elan haptic touchpad (04F3:3358) pressurepad quirk & internal keyboard pairing for libinput
+cat > "${MNT}/etc/libinput/local-overrides.quirks" <<'EOF'
+# Microsoft Surface Laptop Ultra (N1X) input quirks
+
+[Elan Haptic Touchpad (04F3:3358)]
+MatchBus=i2c
+MatchVendor=0x04F3
+MatchProduct=0x3358
+MatchUdevType=touchpad
+AttrInputProp=+INPUT_PROP_PRESSUREPAD
+
+[Microsoft Surface Laptop Ultra Keyboard (045E:0CC7)]
+MatchBus=i2c
+MatchVendor=0x045E
+MatchProduct=0x0CC7
+MatchUdevType=keyboard
+AttrKeyboardIntegration=internal
+EOF
+
+# Break systemd ordering cycle between nvidia-persistenced and systemd-backlight@backlight:nvidia_0
+cat > "${MNT}/etc/systemd/system/nvidia-persistenced.service" <<'EOF'
+[Unit]
+Description=NVIDIA Persistence Daemon
+Wants=syslog.target
+StopWhenUnneeded=true
+
+[Service]
+Type=forking
+ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose
+ExecStopPost=/bin/rm -rf /var/run/nvidia-persistenced
+EOF
 
 cat > "${MNT}/etc/modules-load.d/slu-n1x.conf" <<'EOF'
 slu_n1x_carveout
