@@ -1,0 +1,8 @@
+# Ignore raw binary artifacts and temporary build outputs.
+
+*.img
+*.ko
+*.bin
+*.aml
+*.dsl
+hardware/smbios/

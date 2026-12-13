@@ -1,0 +1,102 @@
+﻿[
+    {
+        "file":  "DSDT_MSFT_00.aml",
+        "signature":  "DSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "MSFT",
+        "oemRevision":  "0x00000002",
+        "length":  68455,
+        "regPath":  "DSDT\\MSFT__\\MSFT____\\00000002"
+    },
+    {
+        "file":  "FACS_01.bin",
+        "signature":  "FACS",
+        "revision":  63,
+        "oemId":  "??\u0000\u0000\u0000\u0000",
+        "oemTableId":  "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+        "oemRevision":  "0x00000000",
+        "length":  64,
+        "regPath":  "FACS"
+    },
+    {
+        "file":  "FACP_OVMFEDK2_02.bin",
+        "signature":  "FACP",
+        "revision":  6,
+        "oemId":  "OVMF",
+        "oemTableId":  "OVMFEDK2",
+        "oemRevision":  "0x20130221",
+        "length":  276,
+        "regPath":  "FADT\\OVMF__\\OVMFEDK2\\20130221"
+    },
+    {
+        "file":  "XSDT_OVMFEDK2_03.bin",
+        "signature":  "XSDT",
+        "revision":  1,
+        "oemId":  "OVMF",
+        "oemTableId":  "OVMFEDK2",
+        "oemRevision":  "0x20130221",
+        "length":  220,
+        "regPath":  "RSDT\\OVMF__\\OVMFEDK2\\20130221"
+    },
+    {
+        "file":  "SSDT_Tpm2Tabl_04.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "Tpm2Tabl",
+        "oemRevision":  "0x00001000",
+        "length":  952,
+        "regPath":  "SSD1\\MSFT__\\Tpm2Tabl\\00001000"
+    },
+    {
+        "file":  "SSDT_SsdtSurf_05.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "SsdtSurf",
+        "oemRevision":  "0x00000002",
+        "length":  22013,
+        "regPath":  "SSD2\\MSFT__\\SsdtSurf\\00000002"
+    },
+    {
+        "file":  "SSDT_SsdtAud_06.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "SsdtAud",
+        "oemRevision":  "0x00001000",
+        "length":  203650,
+        "regPath":  "SSD3\\MSFT__\\SsdtAud_\\00001000"
+    },
+    {
+        "file":  "SSDT_SsdtPld_07.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "SsdtPld",
+        "oemRevision":  "0x00000001",
+        "length":  1132,
+        "regPath":  "SSD4\\MSFT__\\SsdtPld_\\00000001"
+    },
+    {
+        "file":  "SSDT_SsdtCam_08.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "MSFT",
+        "oemTableId":  "SsdtCam",
+        "oemRevision":  "0x00001000",
+        "length":  11142,
+        "regPath":  "SSD5\\MSFT__\\SsdtCam_\\00001000"
+    },
+    {
+        "file":  "SSDT_RotSsdt_09.aml",
+        "signature":  "SSDT",
+        "revision":  2,
+        "oemId":  "NVDA\u0000\u0000",
+        "oemTableId":  "RotSsdt\u0000",
+        "oemRevision":  "0x00000001",
+        "length":  163,
+        "regPath":  "SSDT\\NVDA\\RotSsdt\\00000001"
+    }
+]

@@ -1,0 +1,117 @@
+﻿{
+    "value":  [
+                  {
+                      "file":  "MCFG.bin",
+                      "signature":  "MCFG",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  300
+                  },
+                  {
+                      "file":  "APIC.bin",
+                      "signature":  "APIC",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  1704
+                  },
+                  {
+                      "file":  "PPTT.bin",
+                      "signature":  "PPTT",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  2232
+                  },
+                  {
+                      "file":  "GTDT.bin",
+                      "signature":  "GTDT",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  472
+                  },
+                  {
+                      "file":  "FPDT.bin",
+                      "signature":  "FPDT",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "MSFT",
+                      "length":  68
+                  },
+                  {
+                      "file":  "IORT.bin",
+                      "signature":  "IORT",
+                      "oemId":  "MEDTEK",
+                      "oemTableId":  "MTKSGI",
+                      "length":  6160
+                  },
+                  {
+                      "file":  "CSRT.bin",
+                      "signature":  "CSRT",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  164
+                  },
+                  {
+                      "file":  "DBG2.bin",
+                      "signature":  "DBG2",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  533
+                  },
+                  {
+                      "file":  "MISC.bin",
+                      "signature":  "MISC",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  68
+                  },
+                  {
+                      "file":  "SDEV.bin",
+                      "signature":  "SDEV",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "ISPESS",
+                      "length":  270
+                  },
+                  {
+                      "file":  "SPCR.bin",
+                      "signature":  "SPCR",
+                      "oemId":  "OVMF",
+                      "oemTableId":  "OVMFEDK2",
+                      "length":  80
+                  },
+                  {
+                      "file":  "MSDM.bin",
+                      "signature":  "MSDM",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "\u0000\u0000\u0000\u0000\u0000\u0000\u0000\u0000",
+                      "length":  85
+                  },
+                  {
+                      "file":  "TPM2.bin",
+                      "signature":  "TPM2",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "MSFT",
+                      "length":  80
+                  },
+                  {
+                      "file":  "RGRT.bin",
+                      "signature":  "RGRT",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "MSFT",
+                      "length":  2343266
+                  },
+                  {
+                      "file":  "BGRT.bin",
+                      "signature":  "BGRT",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "MSFT",
+                      "length":  56
+                  },
+                  {
+                      "file":  "RMEM.bin",
+                      "signature":  "RMEM",
+                      "oemId":  "MSFT",
+                      "oemTableId":  "MSFT",
+                      "length":  2248
+                  }
+              ],
+    "Count":  16
+}
