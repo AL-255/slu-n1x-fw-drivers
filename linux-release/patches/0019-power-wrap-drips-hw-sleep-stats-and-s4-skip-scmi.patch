@@ -1,0 +1,331 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] soc: mediatek: power_wrap: report DRIPS hw sleep stats & restrict S4 SCMI device allowlist
+
+1. Map SPM SYSRAM (0x0012F000) in power_wrap_lps0.c to snapshot Standby-DRIPS
+   residency (0x12F1A0) and entry count (0x12F1A8) across s2idle, feed deltas
+   into Linux's native pm_report_hw_sleep_time() / pm_report_max_hw_sleep()
+   (/sys/power/suspend_stats/*_hw_sleep), and re-enable DVFSRC (0x12FC00) in
+   .restore_noirq.
+2. Expose pwrap_drips_stats (RO) and pwrap_elst (WO) in power_wrap_sysfs.c for
+   sleep telemetry and PEPD.ELST diagnostics.
+3. Restrict S4 hibernation SCMI device transitions in power_wrap.c:
+   during S4 hibernation (excluding hybrid-sleep s2idle), skip SCMI device state
+   transitions for all ACPI devices except the 14 USB4/xHCI/tunneled-PCIe paths
+   that require explicit SSPM power coordination.
+---
+
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -336,6 +336,60 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_remove);
+ 
++/*
++ * S4 hibernation SCMI device allowlist:
++ * During S4 hibernation (excluding hybrid-sleep s2idle), skip SCMI device
++ * state transitions for every ACPI device except the 14 USB4/xHCI/tunneled-PCIe
++ * paths that require explicit SSPM power coordination.
++ */
++static bool pwrap_in_hibernate;
++
++static const char * const pwrap_hib_scmi_allowlist[] = {
++	"\\_SB_.UBF0", "\\_SB_.UBF1", "\\_SB_.UBF2", "\\_SB_.UBF3",
++	"\\_SB_.USB0", "\\_SB_.USB1", "\\_SB_.USB2", "\\_SB_.USB3",
++	"\\_SB_.USB4", "\\_SB_.USB5",
++	"\\_SB_.PCIB.RP0_", "\\_SB_.PCIC.RP0_", "\\_SB_.PCID.RP0_", "\\_SB_.PCIE.RP0_",
++};
++
++static bool pwrap_hib_skip_scmi(const struct pwrap_dev_config *cfg)
++{
++	size_t i;
++
++	if (!READ_ONCE(pwrap_in_hibernate))
++		return false;
++#ifdef CONFIG_HIBERNATION
++	if (pm_hibernation_mode_is_suspend())
++		return false;
++#endif
++	if (!cfg->device_path)
++		return true;
++
++	for (i = 0; i < ARRAY_SIZE(pwrap_hib_scmi_allowlist); i++) {
++		if (!strcmp(cfg->device_path, pwrap_hib_scmi_allowlist[i]))
++			return false;
++	}
++	return true;
++}
++
++static int pwrap_hib_pm_notify(struct notifier_block *nb, unsigned long mode, void *data)
++{
++	switch (mode) {
++	case PM_HIBERNATION_PREPARE:
++	case PM_RESTORE_PREPARE:
++		WRITE_ONCE(pwrap_in_hibernate, true);
++		break;
++	case PM_POST_HIBERNATION:
++	case PM_POST_RESTORE:
++		WRITE_ONCE(pwrap_in_hibernate, false);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block pwrap_hib_pm_nb = {
++	.notifier_call = pwrap_hib_pm_notify,
++};
++
+ int mtk_pwrap_dev_suspend(void *dev_cfg, u8 sys_trans)
+ {
+ 	struct pwrap_dev_config *cfg = (struct pwrap_dev_config *)dev_cfg;
+@@ -343,6 +397,8 @@
+ 
+ 	if (!cfg)
+ 		return -ENODEV;
++	if (pwrap_hib_skip_scmi(cfg))
++		return 0;
+ 	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
+ 		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D3, 1, sys_trans);
+ 	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
+@@ -356,6 +412,8 @@
+ 
+ 	if (!cfg)
+ 		return -ENODEV;
++	if (pwrap_hib_skip_scmi(cfg))
++		return 0;
+ 	composite = PWRAP_SCMI_DEV_ACT_PAYLOAD(
+ 		cfg->scmi_config.data[SCMI_DEV_STATE][SCMI_DATA_00], DEV_STA_D0, 0, sys_trans);
+ 	return pwrap_scmi_dispatch(cfg, SCMI_DEV_STATE, composite, __func__);
+@@ -962,6 +1020,7 @@
+ 		dev_warn(dev, "failed to initialize sleep notifications: %d\n", ret);
+ 
+ 	pwrap_default_s2idle(priv);
++	register_pm_notifier(&pwrap_hib_pm_nb);
+ 
+ 	return 0;
+ }
+--- a/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_lps0.c
+@@ -6,7 +6,18 @@
+ #include <linux/acpi.h>
+ #include <linux/bits.h>
+ #include <linux/device.h>
++#include <linux/io.h>
+ #include <linux/pm.h>
++#include <linux/suspend.h>
++
++#define PWRAP_SPM_SYSRAM_PHYS      0x0012F000
++#define PWRAP_SPM_SYSRAM_SIZE      0x1000
++#define PWRAP_SYSRAM_DRIPS_RES_LO  0x1A0
++#define PWRAP_SYSRAM_DRIPS_RES_HI  0x1A4
++#define PWRAP_SYSRAM_DRIPS_CNT     0x1A8
++#define PWRAP_SYSRAM_ABORT_R1      0x470
++#define PWRAP_SYSRAM_ABORT_R2      0x474
++#define PWRAP_SYSRAM_DVFSRC_OFF    0xC00
+ 
+ #include "power_wrap.h"
+ 
+@@ -29,8 +40,25 @@
+ 	bool screen_off;
+ 	bool ms_entered;
+ 	bool lps0_entered;
++	void __iomem *sysram;
++	u64 drips_res_before;
++	u32 drips_cnt_before;
++	u64 max_hw_sleep_us;
+ };
+ 
++static u64 pwrap_read_drips_res(void __iomem *sysram)
++{
++	u32 hi1, lo, hi2;
++
++	do {
++		hi1 = readl(sysram + PWRAP_SYSRAM_DRIPS_RES_HI);
++		lo  = readl(sysram + PWRAP_SYSRAM_DRIPS_RES_LO);
++		hi2 = readl(sysram + PWRAP_SYSRAM_DRIPS_RES_HI);
++	} while (hi1 != hi2);
++
++	return ((u64)hi1 << 32) | lo;
++}
++
+ static int pwrap_lps0_dsm(struct pwrap_lps0 *lps0, unsigned int function)
+ {
+ 	union acpi_object *obj;
+@@ -88,8 +116,15 @@
+ {
+ 	struct pwrap_driver_data *priv = dev_get_drvdata(dev);
+ 
+-	if (priv->lps0)
++	if (priv->lps0) {
++		if (priv->lps0->sysram) {
++			priv->lps0->drips_res_before =
++				pwrap_read_drips_res(priv->lps0->sysram);
++			priv->lps0->drips_cnt_before =
++				readl(priv->lps0->sysram + PWRAP_SYSRAM_DRIPS_CNT);
++		}
+ 		pwrap_lps0_prepare(priv->lps0);
++	}
+ 	return 0;
+ }
+ 
+@@ -97,8 +132,43 @@
+ {
+ 	struct pwrap_driver_data *priv = dev_get_drvdata(dev);
+ 
+-	if (priv->lps0)
++	if (priv->lps0) {
+ 		pwrap_lps0_restore(priv->lps0);
++		if (priv->lps0->sysram) {
++			u64 res_after = pwrap_read_drips_res(priv->lps0->sysram);
++			u32 cnt_after = readl(priv->lps0->sysram + PWRAP_SYSRAM_DRIPS_CNT);
++			u32 abort1 = readl(priv->lps0->sysram + PWRAP_SYSRAM_ABORT_R1);
++			u32 abort2 = readl(priv->lps0->sysram + PWRAP_SYSRAM_ABORT_R2);
++			u64 delta_us = 0;
++			u32 delta_cnt = cnt_after - priv->lps0->drips_cnt_before;
++
++			if (res_after >= priv->lps0->drips_res_before)
++				delta_us = div_u64(res_after - priv->lps0->drips_res_before, 1000);
++
++			pm_report_hw_sleep_time(delta_us);
++			if (delta_us > priv->lps0->max_hw_sleep_us) {
++				priv->lps0->max_hw_sleep_us = delta_us;
++				pm_report_max_hw_sleep(delta_us);
++			}
++			dev_info(dev, "s2idle DRIPS: +%u entries, +%llu us (abort=0x%x/0x%x)\n",
++				 delta_cnt, delta_us, abort1, abort2);
++		}
++	}
++	return 0;
++}
++
++static int pwrap_lps0_restore_noirq(struct device *dev)
++{
++	struct pwrap_driver_data *priv = dev_get_drvdata(dev);
++
++	if (priv->lps0 && priv->lps0->sysram) {
++		u32 cur = readl(priv->lps0->sysram + PWRAP_SYSRAM_DVFSRC_OFF);
++
++		if (cur == 0) {
++			writel(1, priv->lps0->sysram + PWRAP_SYSRAM_DVFSRC_OFF);
++			dev_info(dev, "S4 restore: re-enabled DVFSRC SYSRAM flag\n");
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -106,6 +176,7 @@
+ const struct dev_pm_ops pwrap_lps0_pm_ops = {
+ 	.suspend_noirq = pwrap_lps0_suspend_noirq,
+ 	.resume_noirq = pwrap_lps0_resume_noirq,
++	.restore_noirq = pwrap_lps0_restore_noirq,
+ };
+ 
+ int pwrap_lps0_init(struct pwrap_driver_data *priv)
+@@ -149,6 +220,9 @@
+ 		return -ENOMEM;
+ 	lps0->dev = dev;
+ 	lps0->functions = functions;
++	lps0->sysram = devm_ioremap(dev, PWRAP_SPM_SYSRAM_PHYS, PWRAP_SPM_SYSRAM_SIZE);
++	if (!lps0->sysram)
++		dev_warn(dev, "LPS0: failed to map SPM SYSRAM for DRIPS telemetry\n");
+ 	priv->lps0 = lps0;
+ 	dev_info(dev, "LPS0 EC sleep notifications enabled (functions %#llx)\n",
+ 		 functions);
+--- a/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap_sysfs.c
+@@ -14,6 +14,8 @@
+ #include <linux/sysfs.h>
+ #include <linux/kobject.h>
+ #include <linux/slab.h>
++#include <linux/io.h>
++#include <linux/pm_qos.h>
+ 
+ #include "power_wrap.h"
+ 
+@@ -565,7 +567,87 @@
+ }
+ DEVICE_ATTR_WO(pwrap_power_ctrl_req);
+ 
++static ssize_t pwrap_drips_stats_show(struct device *dev,
++				      struct device_attribute *attr,
++				      char *buf)
++{
++	void __iomem *sysram;
++	int len = 0;
++	u32 off;
++
++	sysram = ioremap(0x0012F000, 0x1000);
++	if (!sysram)
++		return -ENOMEM;
++
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "cpu_wakeup_latency_qos_limit=%d\n",
++			 cpu_wakeup_latency_qos_limit());
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "DSUOFF (0x12F160): res=0x%08x cnt=0x%08x\n",
++			 readl(sysram + 0x160), readl(sysram + 0x168));
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "PGKSL  (0x12F180): res=0x%08x cnt=0x%08x\n",
++			 readl(sysram + 0x180), readl(sysram + 0x188));
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "PGKLL  (0x12F190): res=0x%08x cnt=0x%08x\n",
++			 readl(sysram + 0x190), readl(sysram + 0x198));
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "DRIPS  (0x12F1A0): res=0x%08x cnt=0x%08x\n",
++			 readl(sysram + 0x1A0), readl(sysram + 0x1A8));
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "ABORT  (0x12F470): r1=0x%08x r2=0x%08x\n",
++			 readl(sysram + 0x470), readl(sysram + 0x474));
++	len += scnprintf(buf + len, PAGE_SIZE - len,
++			 "DVFSRC (0x12FC00): val=0x%08x\n",
++			 readl(sysram + 0xC00));
++
++	len += scnprintf(buf + len, PAGE_SIZE - len, "SYSRAM_PPS (0x300..0x380):\n");
++	for (off = 0x300; off < 0x380 && len < PAGE_SIZE - 64; off += 16) {
++		len += scnprintf(buf + len, PAGE_SIZE - len,
++				 "  +0x%03x: %08x %08x %08x %08x\n",
++				 off,
++				 readl(sysram + off),
++				 readl(sysram + off + 4),
++				 readl(sysram + off + 8),
++				 readl(sysram + off + 12));
++	}
++
++	len += scnprintf(buf + len, PAGE_SIZE - len, "SYSRAM_NONZERO (0x100..0x4C0):\n");
++	for (off = 0x100; off < 0x4C0 && len < PAGE_SIZE - 48; off += 4) {
++		u32 v = readl(sysram + off);
++		if (v)
++			len += scnprintf(buf + len, PAGE_SIZE - len,
++					 "  0x12F%03x=0x%08x\n", off, v);
++	}
++
++	iounmap(sysram);
++	return len;
++}
++DEVICE_ATTR_RO(pwrap_drips_stats);
++
++static ssize_t pwrap_elst_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	unsigned long val;
++	union acpi_object arg;
++	struct acpi_object_list args = { .count = 1, .pointer = &arg };
++	acpi_status st;
++
++	if (kstrtoul(buf, 0, &val))
++		return -EINVAL;
++	arg.type = ACPI_TYPE_INTEGER;
++	arg.integer.value = val ? 1 : 0;
++	st = acpi_evaluate_object(ACPI_HANDLE(dev), "ELST", &args, NULL);
++	dev_info(dev, "PEPD.ELST(%lu) -> %s\n", val ? 1UL : 0UL,
++		 ACPI_SUCCESS(st) ? "ok" : acpi_format_exception(st));
++	return ACPI_SUCCESS(st) ? count : -EIO;
++}
++DEVICE_ATTR_WO(pwrap_elst);
++
+ static struct attribute *pwrap_attrs[] = {
++	&dev_attr_pwrap_drips_stats.attr,
++	&dev_attr_pwrap_elst.attr,
+ 	&dev_attr_pwrap_dev_probe.attr,
+ 	&dev_attr_pwrap_dev_remove.attr,
+ 	&dev_attr_pwrap_dev_request.attr,

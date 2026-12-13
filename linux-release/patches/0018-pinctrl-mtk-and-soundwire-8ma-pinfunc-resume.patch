@@ -1,0 +1,370 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] pinctrl/soundwire: mediatek: honor ACPI PinFunction 8 mA drive strength & s2idle resume
+
+Surface Laptop Ultra's SsdtAud.dsl specifies VendorData { 0x04, 0x08 } (8 mA
+drive strength) for SDW0_CLK (GPIO 66) and SDW0_D0 (GPIO 67), plus AMP1/AMP2
+LDO enable GPIOs 0x4A/0x2F toggled by CNT0._PS0. Upstream mtk-sdw only
+programmed pin bias (leaving drv=0 / 2 mA) and did not restore pad config or
+AMP LDOs after DRIPS s2idle resume, causing zero SoundWire devices to attach.
+
+Add mtk_pinctrl_program_pinfunc_by_gpio() and mtk_pinctrl_program_gpio_out_by_gpio(),
+apply 8 mA drive strength + CNT0._PS0 + AMP LDO GPIOs in both probe and
+mtk_sdw_resume(), and expose regs/delays debugfs entries.
+---
+
+--- a/include/linux/soc/mediatek/mtk-pinctrl.h
++++ b/include/linux/soc/mediatek/mtk-pinctrl.h
+@@ -36,5 +36,9 @@
+  * the underlying bias operation.
+  */
+ int mtk_pinctrl_program_bias_by_gpio(unsigned int gpio, u32 pullup, u32 arg);
++int mtk_pinctrl_program_pinfunc_by_gpio(unsigned int gpio, u32 mode,
++					u32 pullup, u32 arg, u32 drv_ma,
++					bool set_ies);
++int mtk_pinctrl_program_gpio_out_by_gpio(unsigned int gpio, int val);
+ 
+ #endif /* __LINUX_SOC_MEDIATEK_MTK_PINCTRL_H */
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+@@ -979,6 +979,134 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_pinctrl_program_bias_by_gpio);
+ 
++static void mtk_pinctrl_log_pin_state(struct mtk_pinctrl *hw,
++				      const struct mtk_pin_desc *desc,
++				      const char *tag)
++{
++	int mode = -1, dir = -1, dout = -1, din = -1;
++	int ies = -1, smt = -1, drv = -1, pu = -1, pd = -1;
++
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_MODE, &mode);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_DIR, &dir);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_DO, &dout);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_DI, &din);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_IES, &ies);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_SMT, &smt);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_DRV, &drv);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_PU, &pu);
++	mtk_hw_get_value(hw, desc, PINCTRL_PIN_REG_PD, &pd);
++
++	dev_info(hw->dev,
++		 "pin %u (%s): mode=%d dir=%d do=%d di=%d ies=%d smt=%d drv=%d pu=%d pd=%d\n",
++		 desc->number, tag, mode, dir, dout, din, ies, smt, drv, pu, pd);
++}
++
++int mtk_pinctrl_program_pinfunc_by_gpio(unsigned int gpio, u32 mode,
++					u32 pullup, u32 arg, u32 drv_ma,
++					bool set_ies)
++{
++	struct mtk_pinctrl *hw, *owner = NULL;
++	const struct mtk_pin_desc *desc;
++	u32 int_pullup, int_arg;
++	int err;
++
++	err = mtk_pinctrl_public_pullup_to_internal(pullup, &int_pullup);
++	if (err)
++		return err;
++	err = mtk_pinctrl_public_arg_to_internal(arg, &int_arg);
++	if (err)
++		return err;
++
++	mutex_lock(&mtk_pinctrl_instances_lock);
++	list_for_each_entry(hw, &mtk_pinctrl_instances, instance_node) {
++		if (gpio >= hw->soc->npins)
++			continue;
++		if (hw->soc->pins[gpio].number != gpio)
++			continue;
++		if (owner) {
++			err = -EINVAL;
++			goto out;
++		}
++		owner = hw;
++	}
++
++	if (!owner) {
++		err = list_empty(&mtk_pinctrl_instances) ? -EPROBE_DEFER : -ENODEV;
++		goto out;
++	}
++
++	desc = &owner->soc->pins[gpio];
++	mutex_lock(&owner->pinconf_lock);
++	mtk_pinctrl_log_pin_state(owner, desc, "before-pinfunc");
++
++	err = mtk_hw_set_value(owner, desc, PINCTRL_PIN_REG_MODE, mode);
++	if (err)
++		dev_warn(owner->dev, "pin %u: set mode=%u failed (%d)\n",
++			 gpio, mode, err);
++
++	if (set_ies)
++		mtk_hw_set_value(owner, desc, PINCTRL_PIN_REG_IES, 1);
++
++	if (drv_ma > 0 && owner->soc->drive_set) {
++		int derr = owner->soc->drive_set(owner, desc, drv_ma);
++		if (derr)
++			dev_warn(owner->dev, "pin %u: drive_set(%u mA) failed (%d)\n",
++				 gpio, drv_ma, derr);
++	}
++
++	if (owner->soc->bias_set_combo)
++		err = owner->soc->bias_set_combo(owner, desc, int_pullup, int_arg);
++	else
++		err = -EOPNOTSUPP;
++
++	mtk_pinctrl_log_pin_state(owner, desc, "after-pinfunc");
++	mutex_unlock(&owner->pinconf_lock);
++
++out:
++	mutex_unlock(&mtk_pinctrl_instances_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(mtk_pinctrl_program_pinfunc_by_gpio);
++
++int mtk_pinctrl_program_gpio_out_by_gpio(unsigned int gpio, int val)
++{
++	struct mtk_pinctrl *hw, *owner = NULL;
++	const struct mtk_pin_desc *desc;
++	int err = 0;
++
++	mutex_lock(&mtk_pinctrl_instances_lock);
++	list_for_each_entry(hw, &mtk_pinctrl_instances, instance_node) {
++		if (gpio >= hw->soc->npins)
++			continue;
++		if (hw->soc->pins[gpio].number != gpio)
++			continue;
++		if (owner) {
++			err = -EINVAL;
++			goto out;
++		}
++		owner = hw;
++	}
++
++	if (!owner) {
++		err = list_empty(&mtk_pinctrl_instances) ? -EPROBE_DEFER : -ENODEV;
++		goto out;
++	}
++
++	desc = &owner->soc->pins[gpio];
++	mutex_lock(&owner->pinconf_lock);
++	mtk_pinctrl_log_pin_state(owner, desc, "before-gpio-out");
++	mtk_hw_set_value(owner, desc, PINCTRL_PIN_REG_MODE, 0);
++	mtk_hw_set_value(owner, desc, PINCTRL_PIN_REG_DO, val ? 1 : 0);
++	mtk_hw_set_value(owner, desc, PINCTRL_PIN_REG_DIR, 1);
++	mtk_pinctrl_log_pin_state(owner, desc, "after-gpio-out");
++	mutex_unlock(&owner->pinconf_lock);
++
++out:
++	mutex_unlock(&mtk_pinctrl_instances_lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(mtk_pinctrl_program_gpio_out_by_gpio);
++
+ static int mtk_rsel_get_si_unit(struct mtk_pinctrl *hw,
+ 				const struct mtk_pin_desc *desc,
+ 				u32 pullup, u32 rsel_val, u32 *si_unit)
+--- a/drivers/soundwire/mediatek/mtk-sdw-top.c
++++ b/drivers/soundwire/mediatek/mtk-sdw-top.c
+@@ -123,7 +123,7 @@
+ 		       SDW_TOP_CON0_GSYNC_DIR_CTRL);
+ }
+ 
+-static void mtk_sdw_top_configure_delays(struct mtk_sdw *mst)
++void mtk_sdw_top_configure_delays(struct mtk_sdw *mst)
+ {
+ 	u32 val = 0;
+ 	u32 mask;
+--- a/drivers/soundwire/mediatek/mtk-sdw-top.h
++++ b/drivers/soundwire/mediatek/mtk-sdw-top.h
+@@ -93,6 +93,7 @@
+ 
+ int mtk_sdw_top_config_select(struct mtk_sdw *mst, int hw_ver);
+ int mtk_sdw_top_init(struct mtk_sdw *mst);
++void mtk_sdw_top_configure_delays(struct mtk_sdw *mst);
+ void mtk_sdw_top_configure_pdi(struct mtk_sdw *mst, u32 pdi,
+ 			       struct mtk_sdw_top_pdi_params *param);
+ int mtk_sdw_top_group_sync_config_get(struct mtk_sdw *mst, u8 id, u32 *cfg);
+--- a/drivers/soundwire/mediatek/mtk-sdw.c
++++ b/drivers/soundwire/mediatek/mtk-sdw.c
+@@ -67,9 +67,23 @@
+ 
+ 	for (i = 0; i < pf->pin_table_length; i++) {
+ 		unsigned int pin = pf->pin_table[i];
++		u32 drv_ma = 0;
+ 
+-		err = mtk_pinctrl_program_bias_by_gpio(pin, pullup,
+-						       MTK_PIN_ENABLE);
++		if (pf->vendor_length >= 2 && pf->vendor_data &&
++		    pf->vendor_data[0] == 0x04 &&
++		    pf->vendor_data[1] >= 2 && pf->vendor_data[1] <= 16)
++			drv_ma = pf->vendor_data[1];
++
++		dev_info(dev,
++			 "SDW pin %u: func=%u pin_cfg=0x%02x pullup=%u drv_ma=%u vlen=%u\n",
++			 pin, pf->function_number, pf->pin_config, pullup,
++			 drv_ma, pf->vendor_length);
++
++		err = mtk_pinctrl_program_pinfunc_by_gpio(pin,
++							  pf->function_number,
++							  pullup,
++							  MTK_PIN_ENABLE,
++							  drv_ma, true);
+ 		if (err == -EPROBE_DEFER) {
+ 			/*
+ 			 * No pinctrl instance has registered yet: the MT8901
+@@ -1250,11 +1264,121 @@
+ 	.write = mtk_sdw_bus_reset_write,
+ };
+ 
++static int mtk_sdw_regs_show(struct seq_file *s, void *unused)
++{
++	struct mtk_sdw *mst = s->private;
++	int i, ret;
++
++	ret = mtk_sdw_enable_reg_clock(mst);
++	if (ret)
++		return ret;
++
++	seq_printf(s, "AUDIO_ENGEN_CON0_USER1 = 0x%08x\n",
++		   readl(mst->base + 0x0018));
++	seq_printf(s, "SDW_TOP_CON0 (0x9048)  = 0x%08x (tzd=%u inv=%u)\n",
++		   readl(mst->top_con + SDW_TOP_CON0),
++		   mst->tzd_delay, mst->tzd_inverse);
++	seq_printf(s, "SDW_TOP_CON1 (0x904c)  = 0x%08x (phy=%u phy2=%u)\n",
++		   readl(mst->top_con + SDW_TOP_CON1),
++		   mst->phy_delay, mst->phy_double_delay);
++
++	for (i = 0; i < mst->num_links; i++) {
++		void __iomem *r = mst->links[i].core.regs;
++		struct sdw_bus *bus = &mst->links[i].core.bus;
++
++		seq_printf(s, "--- IP%d (mclk=%u max_clk=%u curr_dr=%u row=%u col=%u fr=%u) ---\n",
++			   i, bus->prop.mclk_freq, bus->prop.max_clk_freq,
++			   bus->params.curr_dr_freq, bus->prop.default_row,
++			   bus->prop.default_col, bus->prop.default_frame_rate);
++		seq_printf(s, "  MCP_CONFIG=0x%08x MCP_CONTROL=0x%08x MCP_CMDCTRL=0x%08x\n",
++			   readl(r + MCP_CONFIG), readl(r + MCP_CONTROL),
++			   readl(r + MCP_CMDCTRL));
++		seq_printf(s, "  MCP_FRAMESHAPE=0x%08x MCP_FRAMESHAPEINIT=0x%08x MCP_PHYCTRL=0x%08x\n",
++			   readl(r + MCP_FRAMESHAPE), readl(r + MCP_FRAMESHAPEINIT),
++			   readl(r + MCP_PHYCTRL));
++		seq_printf(s, "  MCP_SSP_B0=0x%08x MCP_SSP_B1=0x%08x MCP_CLK_B0=0x%08x MCP_CLK_B1=0x%08x\n",
++			   readl(r + MCP_SSP_CTRL_B0), readl(r + MCP_SSP_CTRL_B1),
++			   readl(r + MCP_CLOCKCTRL_B0), readl(r + MCP_CLOCKCTRL_B1));
++		seq_printf(s, "  MCP_STAT=0x%08x MCP_INTSTAT=0x%08x MCP_INTMASK=0x%08x\n",
++			   readl(r + MCP_STAT), readl(r + MCP_INTSTAT),
++			   readl(r + MCP_INTMASK));
++		seq_printf(s, "  MCP_SLAVESTAT=0x%08x SLVINTSTAT0=0x%08x SLVINTSTAT1=0x%08x\n",
++			   readl(r + MCP_SLAVESTAT), readl(r + MCP_SLAVEINTSTAT0),
++			   readl(r + MCP_SLAVEINTSTAT1));
++	}
++
++	mtk_sdw_disable_reg_clock(mst);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mtk_sdw_regs);
++
++static ssize_t mtk_sdw_delays_read(struct file *file, char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	struct mtk_sdw *mst = file->private_data;
++	char buf[96];
++	int len;
++
++	len = scnprintf(buf, sizeof(buf), "%u %u %u %u\n",
++			mst->tzd_delay, mst->tzd_inverse,
++			mst->phy_delay, mst->phy_double_delay);
++	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
++}
++
++static ssize_t mtk_sdw_delays_write(struct file *file,
++				    const char __user *ubuf,
++				    size_t count, loff_t *ppos)
++{
++	struct mtk_sdw *mst = file->private_data;
++	char buf[64];
++	unsigned int tzd, inv, phy, phy2, phyctrl = 0;
++	int n, ret;
++
++	if (count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++
++	n = sscanf(buf, "%u %u %u %u %x", &tzd, &inv, &phy, &phy2, &phyctrl);
++	if (n < 4)
++		return -EINVAL;
++
++	mst->tzd_delay = tzd;
++	mst->tzd_inverse = inv;
++	mst->phy_delay = phy;
++	mst->phy_double_delay = phy2;
++
++	ret = mtk_sdw_enable_reg_clock(mst);
++	if (ret)
++		return ret;
++	mtk_sdw_top_configure_delays(mst);
++	if (n == 5)
++		writel(phyctrl, mst->links[0].core.regs + MCP_PHYCTRL);
++	mtk_sdw_disable_reg_clock(mst);
++
++	dev_info(mst->dev,
++		 "SDW delays updated: tzd=%u inv=%u phy=%u phy2=%u (n=%d phyctrl=0x%x)\n",
++		 tzd, inv, phy, phy2, n, phyctrl);
++	return count;
++}
++
++static const struct file_operations mtk_sdw_delays_fops = {
++	.open = simple_open,
++	.read = mtk_sdw_delays_read,
++	.write = mtk_sdw_delays_write,
++	.llseek = default_llseek,
++};
++
+ static void mtk_sdw_debugfs_init(struct mtk_sdw *mst)
+ {
+ 	mst->debugfs = debugfs_create_dir(dev_name(mst->dev), NULL);
+ 	debugfs_create_file("bus_reset", 0200, mst->debugfs, mst,
+ 			    &mtk_sdw_bus_reset_fops);
++	debugfs_create_file("regs", 0444, mst->debugfs, mst,
++			    &mtk_sdw_regs_fops);
++	debugfs_create_file("delays", 0600, mst->debugfs, mst,
++			    &mtk_sdw_delays_fops);
+ }
+ 
+ static int mtk_sdw_probe_controller(struct platform_device *pdev)
+@@ -1275,6 +1399,16 @@
+ 	if (ret)
+ 		return dev_err_probe(dev, ret, "failed to apply pin bias\n");
+ 
++	if (ACPI_HANDLE(dev) && acpi_has_method(ACPI_HANDLE(dev), "_PS0")) {
++		acpi_status st;
++		/* Ensure Surface Laptop Ultra AMP1 (0x4A=74) & AMP2 (0x2F=47) LDO GPIOs are outputs HIGH */
++		mtk_pinctrl_program_gpio_out_by_gpio(0x4a, 1);
++		mtk_pinctrl_program_gpio_out_by_gpio(0x2f, 1);
++		st = acpi_evaluate_object(ACPI_HANDLE(dev), "_PS0", NULL, NULL);
++		dev_info(dev, "CNT0 _PS0 evaluated: %s\n", ACPI_SUCCESS(st) ? "ok" : "err");
++		msleep(50);
++	}
++
+ 	mtk_init_sdw_master(mst);
+ 
+ 	mst->dev = dev;
+@@ -1633,6 +1767,18 @@
+ 	struct mtk_sdw *mst = dev_get_drvdata(dev);
+ 	int i, ret;
+ 
++	/* 0. restore pad drive strength/bias and AMP LDO GPIOs after DRIPS/s2idle */
++	ret = mtk_sdw_apply_pin_config(dev);
++	if (ret)
++		dev_warn(dev, "resume: failed to re-apply pin config (%d)\n", ret);
++
++	if (ACPI_HANDLE(dev) && acpi_has_method(ACPI_HANDLE(dev), "_PS0")) {
++		mtk_pinctrl_program_gpio_out_by_gpio(0x4a, 1);
++		mtk_pinctrl_program_gpio_out_by_gpio(0x2f, 1);
++		acpi_evaluate_object(ACPI_HANDLE(dev), "_PS0", NULL, NULL);
++		msleep(25);
++	}
++
+ 	/* 1. enable mtcmos per link */
+ 	for (i = 0; i < mst->num_links; i++) {
+ 		ret = mtk_sdw_enable_power(mst);
