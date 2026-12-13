@@ -1,0 +1,690 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] nvidia-open 620.73.04: GB20B N1X s2idle, hybrid-sleep, S4 hibernation, and shutdown fixes
+
+- Bypass is_pm_unsupported on GB20B N1X PCI IDs (0x2E03/0x2E06/0x2E13/0x2E12)
+  (upstream open-gpu-kernel-modules #1577).
+- Handle PM_RESTORE_PREPARE / PM_POST_RESTORE in nv_pm_notifier (#1343) and
+  include GB20B in nv_suspend_devices() / nv_resume_devices() and
+  nv_pmops_thaw() / nv_pmops_poweroff() so nvl->suspend_count remains balanced
+  across freeze/snapshot/thaw/poweroff/restore (#1464) even though
+  bGpuArchIsZeroFb sets nv->is_tegra_pci_igpu = NV_TRUE.
+- Fix ARM64 cache coherency for uncached allocations in nvidia/nv-vm.c and
+  SEC2/GSP-FMC boot descriptors in ksec2SendBootCommands_GB20B: clean and
+  invalidate newly allocated uncached/WC pages and SEC2 boot descriptors to PoC
+  (`dc civac` + `dsb sy`) so dirty __GFP_ZERO lines in CPU D-cache / N1X 32 MiB
+  SLC cannot shadow or evict over pgprot_noncached() DRAM writes.
+- For non-cold-reset hibernation modes (pm_hibernation_mode_is_suspend() and
+  pm_hibernation_mode_is_test_resume(), where Surface UEFI does not cold-reset
+  the GPU and WPR2 remains intact in DRAM), route NV_PM_ACTION_HIBERNATE
+  through NV_PM_ACTION_STANDBY (SR_WITH_WPR_IN_SYSMEM, bootMode=3).
+- Support real cold-boot S4 hibernation (platform/shutdown/reboot) on GB20B:
+  GB20B (bGpuArchIsZeroFb=1, PDB_PROP_GPU_SC7_SUPPORTED=0) GspRmFmc ucode
+  implements only bootMode 0 (NORMAL cold WPR2 boot) and bootMode 3
+  (SR_WITH_WPR_IN_SYSMEM) — it does not implement SR_SUSPEND/SR_RESUME
+  (bootMode 1), and Surface UEFI re-carves WPR2 fresh in DRAM on cold boot.
+  Park nvidia-drm/nvidia-modeset via nvidia_modeset_remove() and cleanly shut
+  down the RM/GSP adapter in PM_HIBERNATION_PREPARE before snapshot creation,
+  save/restore GB20B PCI Vendor-Specific Capability [9c] (0xa0..0xac), and on
+  PM_POST_HIBERNATION cold-bootstrap GSP-RM (bootMode=0) on UEFI's fresh WPR2
+  and re-probe nvidia-modeset/nvidia-drm (restoring card0-eDP-1 and fb0).
+- Clear stale MSI/MSI-X flags and freed irq_count/msix_entries pointers in
+  nv_shutdown_adapter().
+- Early-return from nv_pci_shutdown() if NV_FLAG_SUSPENDED is set (#1579) or if
+  PM resume failed.
+---
+
+--- a/nvidia/nvidia.Kbuild
++++ b/nvidia/nvidia.Kbuild
+@@ -42,8 +42,14 @@
+ 
+ targets += $(NVIDIA_BINARY_OBJECT_O)
+ 
++quiet_cmd_nv_gb20b_wrap = WRAP    $@
++      cmd_nv_gb20b_wrap = rm -f $@ && $(OBJCOPY) \
++          --add-symbol __nv_orig_ksec2SendBootCommands_GB20B=.text:0x$$($(NM) $< | awk '$$3=="ksec2SendBootCommands_GB20B"{print $$1}'),function,global \
++          --weaken-symbol=ksec2SendBootCommands_GB20B \
++          $< $@
++
+ $(obj)/$(NVIDIA_BINARY_OBJECT_O): $(NVIDIA_BINARY_OBJECT) FORCE
+-	$(call if_changed,symlink)
++	$(call if_changed,nv_gb20b_wrap)
+ 
+ nvidia-y += $(NVIDIA_BINARY_OBJECT_O)
+ 
+--- a/nvidia/nv-vm.c
++++ b/nvidia/nv-vm.c
+@@ -55,6 +55,22 @@
+     {
+         set_pages_uc(page, num_pages);
+     }
++#elif defined(NVCPU_AARCH64)
++    if (!bCached && num_pages > 0)
++    {
++        struct page *page = NV_GET_PAGE_STRUCT(page_ptr->phys_addr);
++        unsigned long start = (unsigned long)page_address(page);
++        unsigned long end = start + ((unsigned long)num_pages << PAGE_SHIFT);
++        unsigned long ctr, line_size, addr;
++
++        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        line_size = 4UL << ((ctr >> 16) & 0xfUL);
++        for (addr = start & ~(line_size - 1UL); addr < end; addr += line_size)
++        {
++            asm volatile("dc civac, %0" :: "r"(addr) : "memory");
++        }
++        asm volatile("dsb sy" ::: "memory");
++    }
+ #endif
+ }
+ 
+@@ -79,6 +95,12 @@
+         return;
+     }
+ 
++#if !defined(NV_SET_MEMORY_ARRAY_UC_PRESENT) && !defined(NV_SET_PAGES_ARRAY_UC_PRESENT)
++    for (i = 0; i < at->num_pages; i++)
++        nv_set_contig_memory_type(&at->page_table[i], 1, bCached);
++    return;
++#endif
++
+     status = os_alloc_mem((void **)&pages,
+                 at->num_pages * sizeof(pages[0]));
+ 
+--- a/nvidia/nv.c
++++ b/nvidia/nv.c
+@@ -34,6 +34,177 @@
+ #include "nv-linux.h"
+ #include "nv-p2p.h"
+ #include "nv-reg.h"
++
++#include <linux/suspend.h>
++#include <linux/pci.h>
++#include <linux/vmalloc.h>
++#include <linux/mm.h>
++
++NvBool nv_gb20b_pm_resume_failed = NV_FALSE;
++static NvBool nv_gb20b_cold_s4_parked = NV_FALSE;
++static NvBool nv_gb20b_vndr_cap_valid = NV_FALSE;
++static int nv_gb20b_vndr_cap_pos = 0;
++static NvU32 nv_gb20b_vndr_cap_dwords[4];
++
++static inline NvBool nv_is_gb20b_n1x(const nv_state_t *nv)
++{
++    NvU16 id = nv->pci_info.device_id;
++    return (id == 0x2E03 || id == 0x2E06 || id == 0x2E13 || id == 0x2E12);
++}
++
++static void nv_gb20b_save_pci_vndr_cap(struct pci_dev *pdev)
++{
++    int pos, i;
++    u8 cap_len = 0;
++
++    if (pdev == NULL)
++        return;
++
++    pos = pci_find_capability(pdev, PCI_CAP_ID_VNDR);
++    if (pos <= 0)
++        return;
++
++    pci_read_config_byte(pdev, pos + 2, &cap_len);
++    if (cap_len < 20)
++        return;
++
++    nv_gb20b_vndr_cap_pos = pos;
++    for (i = 0; i < 4; i++)
++        pci_read_config_dword(pdev, pos + 4 + (i * 4), &nv_gb20b_vndr_cap_dwords[i]);
++    nv_gb20b_vndr_cap_valid = NV_TRUE;
++}
++
++static void nv_gb20b_restore_pci_vndr_cap(struct pci_dev *pdev)
++{
++    int i;
++
++    if (pdev == NULL)
++        return;
++
++    if (nv_gb20b_vndr_cap_valid && nv_gb20b_vndr_cap_pos > 0)
++    {
++        for (i = 0; i < 4; i++)
++            pci_write_config_dword(pdev, nv_gb20b_vndr_cap_pos + 4 + (i * 4),
++                                   nv_gb20b_vndr_cap_dwords[i]);
++    }
++
++    pci_set_master(pdev);
++    pcie_capability_write_word(pdev, PCI_EXP_DEVSTA, 0x000f);
++}
++
++extern NV_STATUS __nv_orig_ksec2SendBootCommands_GB20B(void *pGpu, void *pKernelSec2);
++extern NV_STATUS memdescMap(void *pMemDesc, NvU64 Offset, NvU64 Size,
++                            NvBool Kernel, NvU32 Protect, NvP64 *pAddress, NvP64 *pPriv);
++extern void memdescUnmap(void *pMemDesc, NvBool Kernel, NvP64 Address, NvP64 Priv);
++
++NV_STATUS ksec2SendBootCommands_GB20B(void *pGpu, void *pKernelSec2);
++
++static void nv_gb20b_clean_inval_kva_range_poc(unsigned long start, unsigned long end)
++{
++#if defined(NVCPU_AARCH64)
++    if (start < end)
++    {
++        unsigned long ctr, line_size, addr;
++
++        asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++        line_size = 4UL << ((ctr >> 16) & 0xfUL);
++        for (addr = start & ~(line_size - 1UL); addr < end; addr += line_size)
++        {
++            asm volatile("dc civac, %0" :: "r"(addr) : "memory");
++        }
++        asm volatile("dsb sy" ::: "memory");
++    }
++#else
++    (void)start;
++    (void)end;
++#endif
++}
++
++static void nv_gb20b_clean_inval_memdesc_poc(void *pMemDesc)
++{
++#if defined(NVCPU_AARCH64)
++    NvU64 size;
++    NvP64 pVa = (NvP64)0;
++    NvP64 pPriv = (NvP64)0;
++
++    if (pMemDesc == NULL)
++        return;
++
++    size = *(NvU64 *)((NvU8 *)pMemDesc + 48);
++    if (size == 0)
++        return;
++
++    if (memdescMap(pMemDesc, 0, size, NV_TRUE, 1U /* NV_PROTECT_READABLE */, &pVa, &pPriv) != NV_OK)
++        return;
++
++    if (pVa != (NvP64)0)
++    {
++        unsigned long kva = (unsigned long)(uintptr_t)pVa;
++
++        if (is_vmalloc_addr((const void *)kva))
++        {
++            unsigned long base = kva & PAGE_MASK;
++            unsigned long end = PAGE_ALIGN(kva + (unsigned long)size);
++            unsigned long cur;
++            unsigned long ctr, line_size;
++
++            asm volatile("mrs %0, ctr_el0" : "=r"(ctr));
++            line_size = 4UL << ((ctr >> 16) & 0xfUL);
++
++            for (cur = base; cur < end; cur += PAGE_SIZE)
++            {
++                struct page *pg = vmalloc_to_page((const void *)cur);
++                if (pg != NULL && pfn_valid(page_to_pfn(pg)))
++                {
++                    unsigned long lva = (unsigned long)page_address(pg);
++                    unsigned long addr;
++
++                    for (addr = lva; addr < lva + PAGE_SIZE; addr += line_size)
++                    {
++                        asm volatile("dc civac, %0" :: "r"(addr) : "memory");
++                    }
++                }
++            }
++            asm volatile("dsb sy" ::: "memory");
++        }
++        else
++        {
++            nv_gb20b_clean_inval_kva_range_poc(kva, kva + (unsigned long)size);
++        }
++    }
++
++    memdescUnmap(pMemDesc, NV_TRUE, pVa, pPriv);
++#else
++    (void)pMemDesc;
++#endif
++}
++
++NV_STATUS ksec2SendBootCommands_GB20B(void *pGpu, void *pKernelSec2)
++{
++    if (pKernelSec2 != NULL)
++    {
++        void *pGspFmcMemdesc = *(void **)((NvU8 *)pKernelSec2 + 2264);
++        nv_gb20b_clean_inval_memdesc_poc(pGspFmcMemdesc);
++    }
++
++    if (pGpu != NULL)
++    {
++        NvU8 *pKernelGsp = *(NvU8 **)((NvU8 *)pGpu + 7464);
++        if (pKernelGsp != NULL)
++        {
++            void *pWprMeta = *(void **)(pKernelGsp + 2728);
++            void *pSRMeta = *(void **)(pKernelGsp + 2824);
++            void *pGspFmcArgs = *(void **)(pKernelGsp + 2840);
++
++            nv_gb20b_clean_inval_memdesc_poc(pWprMeta);
++            nv_gb20b_clean_inval_memdesc_poc(pSRMeta);
++            nv_gb20b_clean_inval_memdesc_poc(pGspFmcArgs);
++        }
++    }
++
++    return __nv_orig_ksec2SendBootCommands_GB20B(pGpu, pKernelSec2);
++}
++
+ #include "nv-msi.h"
+ #include "nv-pci-table.h"
+ #include "nv-chardev-numbers.h"
+@@ -2190,8 +2361,12 @@
+         if (nv->flags & NV_FLAG_USES_MSI)
+         {
+             NV_PCI_DISABLE_MSI(nvl->pci_dev);
++            nv->flags &= ~NV_FLAG_USES_MSI;
+             if(nvl->irq_count)
++            {
+                 NV_KFREE(nvl->irq_count, nvl->num_intr * sizeof(nv_irq_count_info_t));
++                nvl->irq_count = NULL;
++            }
+         }
+     }
+     else if (nv->flags & NV_FLAG_SOC_DISPLAY)
+@@ -2205,7 +2380,9 @@
+         pci_disable_msix(nvl->pci_dev);
+         nv->flags &= ~NV_FLAG_USES_MSIX;
+         NV_KFREE(nvl->msix_entries, nvl->num_intr*sizeof(struct msix_entry));
++        nvl->msix_entries = NULL;
+         NV_KFREE(nvl->irq_count, nvl->num_intr*sizeof(nv_irq_count_info_t));
++        nvl->irq_count = NULL;
+     }
+ #endif
+ 
+@@ -4642,6 +4819,16 @@
+              */
+             nv_kthread_q_flush(&nvl->open_q);
+ 
++            if (pm_action == NV_PM_ACTION_HIBERNATE && nv_is_gb20b_n1x(nv))
++            {
++                if (pm_hibernation_mode_is_suspend() || pm_hibernation_mode_is_test_resume())
++                {
++                    nv_printf(NV_DBG_INFO,
++                        "NVRM: GB20B N1X: non-cold-reset hibernate (suspend/test_resume) -> STANDBY WPR-in-sysmem\n");
++                    pm_action = NV_PM_ACTION_STANDBY;
++                }
++            }
++
+             status = rm_power_management(sp, nv, pm_action);
+ 
+             nv_kthread_q_stop(&nvl->bottom_half_q);
+@@ -4656,7 +4843,12 @@
+             if (status != NV_OK)
+                 break;
+ 
++            if (nv_is_gb20b_n1x(nv) && nvl->pci_dev != NULL)
++                nv_gb20b_restore_pci_vndr_cap(nvl->pci_dev);
++
+             status = rm_power_management(sp, nv, pm_action);
++            if (nv_is_gb20b_n1x(nv))
++                nv_gb20b_pm_resume_failed = (status != NV_OK);
+             break;
+         }
+         default:
+@@ -4686,12 +4878,14 @@
+         break;
+ 
+     case PM_HIBERNATION_PREPARE:
++    case PM_RESTORE_PREPARE:
+         power_state = NV_POWER_STATE_IN_HIBERNATE;
+         name = "hibernate";
+         break;
+ 
+     case PM_POST_SUSPEND:
+     case PM_POST_HIBERNATION:
++    case PM_POST_RESTORE:
+         power_state = NV_POWER_STATE_RUNNING;
+         name = "resume";
+         break;
+@@ -4841,18 +5035,27 @@
+ 
+     down(&nvl->ldata_lock);
+ 
++    if (nv_is_gb20b_n1x(nv) && nv_gb20b_cold_s4_parked)
++    {
++        status = NV_OK;
++        goto done;
++    }
++
+     if (((nv->flags & NV_FLAG_INITIALIZED) == 0) &&
+         ((nv->flags & NV_FLAG_PERSISTENT_SW_STATE) == 0))
+     {
+         goto done;
+     }
+ 
+-    if (nv->is_pm_unsupported)
++    if (nv->is_pm_unsupported && !nv_is_gb20b_n1x(nv))
+     {
+         status = NV_ERR_NOT_SUPPORTED;
+         goto done;
+     }
+ 
++    if (nv_is_gb20b_n1x(nv) && pci_dev != NULL)
++        nv_gb20b_save_pci_vndr_cap(pci_dev);
++
+     if ((nv->flags & NV_FLAG_SUSPENDED) != 0)
+     {
+         nvl->suspend_count++;
+@@ -4902,7 +5105,7 @@
+ )
+ {
+     NV_STATUS status = NV_OK;
+-    struct pci_dev *pci_dev;
++    struct pci_dev *pci_dev = NULL;
+ #if defined(NV_PM_RUNTIME_AVAILABLE) && defined(NV_PM_DOMAIN_AVAILABLE)
+     struct pci_bus *bus;
+     struct pci_host_bridge *bridge;
+@@ -4951,6 +5154,14 @@
+ 
+     down(&nvl->ldata_lock);
+ 
++    if (nv_is_gb20b_n1x(nv) && nv_gb20b_cold_s4_parked)
++    {
++        if (pci_dev != NULL)
++            nv_gb20b_restore_pci_vndr_cap(pci_dev);
++        status = NV_OK;
++        goto done;
++    }
++
+     if ((nv->flags & NV_FLAG_SUSPENDED) == 0)
+     {
+         goto done;
+@@ -4977,6 +5188,166 @@
+     return status;
+ }
+ 
++static nv_linux_state_t *nv_find_gb20b_n1x_device(void)
++{
++    nv_linux_state_t *nvl;
++    nv_linux_state_t *found = NULL;
++
++    LOCK_NV_LINUX_DEVICES();
++    for (nvl = nv_linux_devices; nvl != NULL; nvl = nvl->next)
++    {
++        if (nv_is_gb20b_n1x(NV_STATE_PTR(nvl)))
++        {
++            found = nvl;
++            break;
++        }
++    }
++    UNLOCK_NV_LINUX_DEVICES();
++
++    return found;
++}
++
++/*
++ * GB20B (N1X Zero-FB Blackwell iGPU) cold-reset S4 hibernate/restore:
++ *
++ * GB20B has bGpuArchIsZeroFb == NV_TRUE and PDB_PROP_GPU_SC7_SUPPORTED == NV_FALSE.
++ * Its SEC2-signed GspRmFmc ucode implements only bootMode 0 (NORMAL cold WPR2
++ * boot) and bootMode 3 (SR_WITH_WPR_IN_SYSMEM, used across s2idle DRIPS and
++ * non-cold-reset hybrid-sleep/test_resume where DRAM and WPR2 stay powered);
++ * it does not implement SR_SUSPEND/SR_RESUME (bootMode 1), and across a real
++ * cold-boot S4 hibernate Surface UEFI cold-resets the GPU and re-carves WPR2
++ * fresh in DRAM.
++ *
++ * Therefore, before taking a cold-reset S4 hibernation snapshot
++ * (!pm_hibernation_mode_is_suspend() && !pm_hibernation_mode_is_test_resume()),
++ * cleanly detach nvidia-drm/nvidia-modeset via nvidia_modeset_remove() and shut
++ * down the RM/GSP adapter so zero stale GSP-RM client handles or WPR2 pointers
++ * are frozen into the snapshot. In PM_POST_HIBERNATION after snapshot restore,
++ * restore PCI Vendor-Specific Capability [9c], cold-bootstrap GSP-RM
++ * (bootMode 0) on Surface UEFI's fresh WPR2, and re-probe nvidia-modeset /
++ * nvidia-drm (restoring card0-eDP-1 and fb0 console).
++ */
++static NV_STATUS nv_gb20b_cold_s4_park(nv_linux_state_t *nvl)
++{
++    nv_state_t *nv = NV_STATE_PTR(nvl);
++    nvidia_stack_t *sp = NULL;
++    NV_STATUS status;
++    NvU64 usage;
++
++    if (nv_gb20b_cold_s4_parked)
++        return NV_OK;
++
++    printk(KERN_INFO
++           "NVRM: GB20B N1X: cold-reset S4 hibernate prepare -> parking DRM/NVKMS and shutting down GSP adapter\n");
++
++    if (nvl->pci_dev != NULL)
++        nv_gb20b_save_pci_vndr_cap(nvl->pci_dev);
++
++    status = nv_uvm_suspend();
++    WARN_ON(status != NV_OK);
++    if (status != NV_OK)
++        return status;
++
++    nv_kthread_q_flush(&nvl->open_q);
++
++    /* Unplug nvidia-drm card0/fb0, free NVKMS device, and drop NVKMS GPU ref */
++    nvidia_modeset_remove(nv->gpu_id);
++
++    if (nv_kmem_cache_alloc_stack(&sp) != 0)
++    {
++        nv_uvm_resume();
++        nvidia_modeset_probe(nvl);
++        return NV_ERR_NO_MEMORY;
++    }
++
++    down(&nvl->ldata_lock);
++    usage = atomic64_read(&nvl->usage_count);
++    if ((nv->flags & NV_FLAG_INITIALIZED) != 0)
++    {
++        if (usage == 0)
++        {
++            nv_stop_device(nv, sp);
++        }
++        else
++        {
++            printk(KERN_WARNING
++                   "NVRM: GB20B N1X: %llu open user fd(s) remain during cold-S4 prepare; forcing adapter shutdown\n",
++                   (unsigned long long)usage);
++            nv_stop_device(nv, sp);
++        }
++    }
++    nv->flags &= ~(NV_FLAG_USES_MSI | NV_FLAG_USES_MSIX | NV_FLAG_SUSPENDED);
++    nvl->suspend_count = 0;
++    nv_gb20b_cold_s4_parked = NV_TRUE;
++    up(&nvl->ldata_lock);
++
++    nv_kmem_cache_free_stack(sp);
++
++    printk(KERN_INFO
++           "NVRM: GB20B N1X: cold-reset S4 park complete (flags=0x%x usage=%llu)\n",
++           nv->flags, (unsigned long long)usage);
++    return NV_OK;
++}
++
++static NV_STATUS nv_gb20b_cold_s4_unpark(nv_linux_state_t *nvl)
++{
++    nv_state_t *nv = NV_STATE_PTR(nvl);
++    NV_STATUS uvm_status;
++
++    nv_gb20b_cold_s4_parked = NV_FALSE;
++    nv_gb20b_pm_resume_failed = NV_FALSE;
++
++    if (nvl->pci_dev != NULL)
++        nv_gb20b_restore_pci_vndr_cap(nvl->pci_dev);
++
++    if (nvl->init_on_probe)
++    {
++        nvidia_stack_t *sp = NULL;
++        if (nv_kmem_cache_alloc_stack(&sp) == 0)
++        {
++            int rc;
++            down(&nvl->ldata_lock);
++            if ((nv->flags & NV_FLAG_INITIALIZED) == 0)
++            {
++                rc = nv_start_device(nv, sp);
++                if (rc != 0)
++                {
++                    printk(KERN_ERR
++                           "NVRM: GB20B N1X: nv_start_device failed on cold-S4 restore (rc=%d)\n",
++                           rc);
++                    nv_gb20b_pm_resume_failed = NV_TRUE;
++                }
++            }
++            up(&nvl->ldata_lock);
++            nv_kmem_cache_free_stack(sp);
++        }
++    }
++
++    /*
++     * Re-probe NVKMS & nvidia-drm (when !init_on_probe, nvKms->allocateDevice
++     * opens the GPU and runs nv_start_device -> rm_init_adapter with bootMode=0
++     * on Surface UEFI's fresh WPR2, then registers card0 and fb0 console).
++     */
++    nvidia_modeset_probe(nvl);
++
++    uvm_status = nv_uvm_resume();
++    WARN_ON(uvm_status != NV_OK);
++
++    if ((nv->flags & NV_FLAG_INITIALIZED) == 0)
++    {
++        nv_gb20b_pm_resume_failed = NV_TRUE;
++        printk(KERN_ERR
++               "NVRM: GB20B N1X: cold-reset S4 restore left GPU uninitialized (flags=0x%x)\n",
++               nv->flags);
++        return NV_ERR_GENERIC;
++    }
++
++    printk(KERN_INFO
++           "NVRM: GB20B N1X: cold-reset S4 restore complete (GSP cold-booted + DRM/NVKMS active, flags=0x%x usage=%lld)\n",
++           nv->flags, (long long)atomic64_read(&nvl->usage_count));
++    return NV_OK;
++}
++
+ static NV_STATUS
+ nv_resume_devices(
+     nv_pm_action_t pm_action,
+@@ -4987,6 +5358,14 @@
+     NvBool resume_devices = NV_TRUE;
+     NV_STATUS status;
+ 
++    if (nv_gb20b_cold_s4_parked)
++    {
++        nv_linux_state_t *gb20b_nvl = nv_find_gb20b_n1x_device();
++        if (gb20b_nvl != NULL)
++            return nv_gb20b_cold_s4_unpark(gb20b_nvl);
++        nv_gb20b_cold_s4_parked = NV_FALSE;
++    }
++
+     if (pm_action_depth == NV_PM_ACTION_DEPTH_MODESET)
+     {
+         goto resume_modeset;
+@@ -5003,7 +5382,7 @@
+     {
+         nv_state_t *nv = NV_STATE_PTR(nvl);
+ 
+-        if (resume_devices && nv_dev_needs_vidmem_preservation(nv))
++        if (resume_devices && (nv_dev_needs_vidmem_preservation(nv) || nv_is_gb20b_n1x(nv)))
+         {
+             status = nvidia_resume(nvl->dev, pm_action);
+             WARN_ON(status != NV_OK);
+@@ -5054,7 +5433,7 @@
+     {
+         nv_state_t *nv = NV_STATE_PTR(nvl);
+ 
+-        if (nv->is_pm_unsupported)
++        if (nv->is_pm_unsupported && !nv_is_gb20b_n1x(nv))
+         {
+             UNLOCK_NV_LINUX_DEVICES();
+             return NV_ERR_NOT_SUPPORTED;
+@@ -5063,6 +5442,15 @@
+ 
+     UNLOCK_NV_LINUX_DEVICES();
+ 
++    if (pm_action == NV_PM_ACTION_HIBERNATE &&
++        !pm_hibernation_mode_is_suspend() &&
++        !pm_hibernation_mode_is_test_resume())
++    {
++        nv_linux_state_t *gb20b_nvl = nv_find_gb20b_n1x_device();
++        if (gb20b_nvl != NULL)
++            return nv_gb20b_cold_s4_park(gb20b_nvl);
++    }
++
+     nvidia_modeset_suspend(0);
+ 
+     if (pm_action_depth == NV_PM_ACTION_DEPTH_MODESET)
+@@ -5107,7 +5495,7 @@
+     {
+         nv_state_t *nv = NV_STATE_PTR(nvl);
+ 
+-        if (nv_dev_needs_vidmem_preservation(nv))
++        if (nv_dev_needs_vidmem_preservation(nv) || nv_is_gb20b_n1x(nv))
+         {
+             status = nvidia_suspend(nvl->dev, pm_action, NV_TRUE);
+             if (status != NV_OK)
+@@ -5134,12 +5522,15 @@
+         {
+             nv_state_t *nv = NV_STATE_PTR(nvl);
+ 
+-            if (resume_devices && nv_dev_needs_vidmem_preservation(nv))
++            if (resume_devices && (nv_dev_needs_vidmem_preservation(nv) || nv_is_gb20b_n1x(nv)))
+             {
+                 nvidia_resume(nvl->dev, NV_PM_ACTION_RESUME);
+             }
+ 
+-            nv_restore_user_channels(nv);
++            if (nv_dev_needs_vidmem_preservation(nv))
++            {
++                nv_restore_user_channels(nv);
++            }
+         }
+ 
+         UNLOCK_NV_LINUX_DEVICES();
+@@ -5261,7 +5652,10 @@
+     struct device *dev
+ )
+ {
+-    return 0;
++    NV_STATUS status;
++
++    status = nvidia_resume(dev, NV_PM_ACTION_RESUME);
++    return (status == NV_OK) ? 0 : -EIO;
+ }
+ 
+ int nv_pmops_restore(
+@@ -5278,7 +5672,14 @@
+     struct device *dev
+ )
+ {
+-    return 0;
++    NV_STATUS status;
++
++    status = nvidia_suspend(dev, NV_PM_ACTION_HIBERNATE, NV_FALSE);
++
++    if (status != NV_OK)
++        nvidia_resume(dev, NV_PM_ACTION_RESUME);
++
++    return (status == NV_OK) ? 0 : -EIO;
+ }
+ 
+ static int
+--- a/nvidia/nv-pci.c
++++ b/nvidia/nv-pci.c
+@@ -30,6 +30,8 @@
+ #include "nv-tegra-clk.h"
+ #include "nvstatuscodes.h"
+ 
++extern NvBool nv_gb20b_pm_resume_failed;
++
+ #define NV_TDISP_AER_DVSEC0_OFFSET          0x0af8U
+ #define NV_TDISP_AER_TDI_STATE_SHIFT        30U
+ #define NV_TDISP_AER_TDI_STATE_MASK         0x3U
+@@ -1969,6 +1971,15 @@
+         return;
+     }
+ 
++    if ((nvl->nv_state.flags & NV_FLAG_SUSPENDED) != 0 || nv_gb20b_pm_resume_failed)
++    {
++#ifdef CONFIG_PCI
++        pci_clear_master(pci_dev);
++#endif
++        udelay(1);
++        return;
++    }
++
+ #if defined(CONFIG_PM_DEVFREQ)
+     nv_pci_tegra_unregister_devfreq(pci_dev);
+ #endif

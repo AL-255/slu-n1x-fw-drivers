@@ -1,0 +1,203 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] iommu/arm-smmu-v3 & PCI/ATS: reprogram SMMUv3 and flush endpoint ATC on S4 restore
+
+Upstream arm-smmu-v3 defines no hibernation PM callbacks. After
+swsusp_arch_resume() restores RAM from a hibernation image, the SMMUv3 hardware
+CMDQ/EVTQ PROD/CONS registers and cached STEs/TLBs are desynchronized from the
+restored kernel structs, causing subsequent DMA to stall. In addition, if the
+boot kernel enabled PCIe ATS on an endpoint (such as GB20B 000f:01:00.0) prior
+to swsusp_arch_resume(), pci_restore_ats_state() writes Enable=1 over Enable=1
+without transitioning 1 -> 0, leaving stale boot-kernel IOVA translations in
+the endpoint's internal ATC.
+
+1. Add arm_smmu_pm_restore_noirq() under CONFIG_HIBERNATION to disable the SMMU,
+   ack GERROR, reprogram CR1/CR2/STRTAB_BASE, resynchronize CMDQ/EVTQ/PRIQ
+   PROD/CONS (including cmdq.owner_prod, cmdq.lock, and cmdq.valid_map) to 0,
+   zero-initialize CFGI_ALL + TLBI commands, clear MSI IRQ_CFG0 registers when
+   wired IRQs are used, re-enable wired IRQs, and set CR0_SMMUEN.
+2. Clear PCI_ATS_CTRL to 0 before restoring PCI_ATS_CTRL_ENABLE in
+   pci_restore_ats_state() to flush the endpoint ATC per PCIe r6.0 sec 10.5.1.
+---
+
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -2311,7 +2311,7 @@
+ 				   ioasid_t ssid)
+ {
+ 	int i;
+-	struct arm_smmu_cmdq_ent cmd;
++	struct arm_smmu_cmdq_ent cmd = { 0 };
+ 	struct arm_smmu_cmdq_batch cmds;
+ 
+ 	arm_smmu_atc_inv_to_cmd(ssid, 0, 0, &cmd);
+@@ -5573,11 +5573,153 @@
+ 	platform_driver_unregister(drv);
+ }
+ 
++#ifdef CONFIG_HIBERNATION
++static int arm_smmu_pm_restore_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++	struct arm_smmu_cmdq_ent cmd = { 0 };
++	u32 reg, enables = 0, irqen_flags = IRQ_CTRL_GERROR_IRQEN;
++	u32 gerror, gerrorn;
++	int ret;
++
++	if (!smmu)
++		return 0;
++
++	reg = readl_relaxed(smmu->base + ARM_SMMU_CR0);
++	if (reg & CR0_SMMUEN)
++		arm_smmu_update_gbpa(smmu, GBPA_ABORT, 0);
++
++	ret = arm_smmu_device_disable(smmu);
++	if (ret)
++		return ret;
++
++	/* Ack any latched GERROR bits before re-enabling queues */
++	gerror = readl_relaxed(smmu->base + ARM_SMMU_GERROR);
++	gerrorn = readl_relaxed(smmu->base + ARM_SMMU_GERRORN);
++	if ((gerror ^ gerrorn) & GERROR_ERR_MASK)
++		writel(gerror, smmu->base + ARM_SMMU_GERRORN);
++
++	/* Reprogram CR1, CR2 and Stream Table */
++	reg = FIELD_PREP(CR1_TABLE_SH, ARM_SMMU_SH_ISH) |
++	      FIELD_PREP(CR1_TABLE_OC, CR1_CACHE_WB) |
++	      FIELD_PREP(CR1_TABLE_IC, CR1_CACHE_WB) |
++	      FIELD_PREP(CR1_QUEUE_SH, ARM_SMMU_SH_ISH) |
++	      FIELD_PREP(CR1_QUEUE_OC, CR1_CACHE_WB) |
++	      FIELD_PREP(CR1_QUEUE_IC, CR1_CACHE_WB);
++	writel_relaxed(reg, smmu->base + ARM_SMMU_CR1);
++
++	reg = CR2_PTM | CR2_RECINVSID;
++	if (smmu->features & ARM_SMMU_FEAT_E2H)
++		reg |= CR2_E2H;
++	writel_relaxed(reg, smmu->base + ARM_SMMU_CR2);
++
++	arm_smmu_write_strtab(smmu);
++
++	/*
++	 * Resynchronize software and hardware CMDQ state to 0, including
++	 * owner_prod, lock, and valid_map so arm_smmu_cmdq_issue_cmdlist()
++	 * does not spin waiting for a pre-snapshot owner_prod != 0.
++	 */
++	smmu->cmdq.q.llq.val = 0;
++	atomic_set(&smmu->cmdq.owner_prod, 0);
++	atomic_set(&smmu->cmdq.lock, 0);
++	if (smmu->cmdq.valid_map)
++		bitmap_zero((unsigned long *)smmu->cmdq.valid_map,
++			    1U << smmu->cmdq.q.llq.max_n_shift);
++	writeq_relaxed(smmu->cmdq.q.q_base, smmu->base + ARM_SMMU_CMDQ_BASE);
++	writel_relaxed(0, smmu->base + ARM_SMMU_CMDQ_PROD);
++	writel_relaxed(0, smmu->base + ARM_SMMU_CMDQ_CONS);
++
++	enables |= CR0_CMDQEN;
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(dev, "S4 restore: failed to enable cmdq\n");
++		return ret;
++	}
++
++	/* Invalidate cached STE/CDs and TLBs */
++	cmd.opcode = CMDQ_OP_CFGI_ALL;
++	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++	if (smmu->features & ARM_SMMU_FEAT_HYP) {
++		cmd.opcode = CMDQ_OP_TLBI_EL2_ALL;
++		arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++	}
++	cmd.opcode = CMDQ_OP_TLBI_NSNH_ALL;
++	arm_smmu_cmdq_issue_cmd_with_sync(smmu, &cmd);
++
++	/* Resynchronize EVTQ */
++	smmu->evtq.q.llq.val = 0;
++	writeq_relaxed(smmu->evtq.q.q_base, smmu->base + ARM_SMMU_EVTQ_BASE);
++	writel_relaxed(0, smmu->page1 + ARM_SMMU_EVTQ_PROD);
++	writel_relaxed(0, smmu->page1 + ARM_SMMU_EVTQ_CONS);
++	enables |= CR0_EVTQEN;
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(dev, "S4 restore: failed to enable evtq\n");
++		return ret;
++	}
++
++	/* Resynchronize PRIQ if supported */
++	if (smmu->features & ARM_SMMU_FEAT_PRI) {
++		smmu->priq.q.llq.val = 0;
++		writeq_relaxed(smmu->priq.q.q_base, smmu->base + ARM_SMMU_PRIQ_BASE);
++		writel_relaxed(0, smmu->page1 + ARM_SMMU_PRIQ_PROD);
++		writel_relaxed(0, smmu->page1 + ARM_SMMU_PRIQ_CONS);
++		enables |= CR0_PRIQEN;
++		ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++		if (ret)
++			return ret;
++	}
++
++	if (smmu->features & ARM_SMMU_FEAT_ATS) {
++		enables |= CR0_ATSCHK;
++		ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++		if (ret)
++			return ret;
++	}
++
++	/* Re-enable wired SMMU interrupts without re-requesting Linux IRQs */
++	arm_smmu_write_reg_sync(smmu, 0, ARM_SMMU_IRQ_CTRL, ARM_SMMU_IRQ_CTRLACK);
++	writeq_relaxed(0, smmu->base + ARM_SMMU_GERROR_IRQ_CFG0);
++	writeq_relaxed(0, smmu->base + ARM_SMMU_EVTQ_IRQ_CFG0);
++	if (smmu->features & ARM_SMMU_FEAT_PRI)
++		writeq_relaxed(0, smmu->base + ARM_SMMU_PRIQ_IRQ_CFG0);
++	irqen_flags |= IRQ_CTRL_EVTQ_IRQEN;
++	if (smmu->features & ARM_SMMU_FEAT_PRI)
++		irqen_flags |= IRQ_CTRL_PRIQ_IRQEN;
++	arm_smmu_write_reg_sync(smmu, irqen_flags, ARM_SMMU_IRQ_CTRL, ARM_SMMU_IRQ_CTRLACK);
++
++	/* Re-enable SMMU translation */
++	enables |= CR0_SMMUEN;
++	ret = arm_smmu_write_reg_sync(smmu, enables, ARM_SMMU_CR0, ARM_SMMU_CR0ACK);
++	if (ret) {
++		dev_err(dev, "S4 restore: failed to enable SMMU\n");
++		return ret;
++	}
++
++	if (smmu->impl_ops && smmu->impl_ops->device_reset) {
++		ret = smmu->impl_ops->device_reset(smmu);
++		if (ret)
++			return ret;
++	}
++
++	dev_info(dev, "S4 restore: SMMUv3 strtab/cmdq/evtq resynchronized\n");
++	return 0;
++}
++
++static const struct dev_pm_ops arm_smmu_pm_ops = {
++	.restore_noirq = arm_smmu_pm_restore_noirq,
++};
++#endif
++
+ static struct platform_driver arm_smmu_driver = {
+ 	.driver	= {
+ 		.name			= "arm-smmu-v3",
+ 		.of_match_table		= arm_smmu_of_match,
+ 		.suppress_bind_attrs	= true,
++#ifdef CONFIG_HIBERNATION
++		.pm			= &arm_smmu_pm_ops,
++#endif
+ 	},
+ 	.probe	= arm_smmu_device_probe,
+ 	.remove = arm_smmu_device_remove,
+--- a/drivers/pci/ats.c
++++ b/drivers/pci/ats.c
+@@ -147,6 +147,14 @@
+ 	if (!dev->ats_enabled)
+ 		return;
+ 
++	/*
++	 * If the boot kernel enabled ATS before swsusp_arch_resume(), writing
++	 * Enable=1 over Enable=1 leaves stale boot-kernel translations in the
++	 * endpoint ATC. Clear Enable first (1 -> 0) to flush the endpoint ATC
++	 * per PCIe Base Spec r6.0, sec 10.5.1.
++	 */
++	pci_write_config_word(dev, dev->ats_cap + PCI_ATS_CTRL, 0);
++
+ 	ctrl = PCI_ATS_CTRL_ENABLE;
+ 	if (!dev->is_virtfn)
+ 		ctrl |= PCI_ATS_CTRL_STU(dev->ats_stu - PCI_ATS_MIN_STU);

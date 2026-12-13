@@ -1,0 +1,74 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] PM: hibernate / arm64: clean and invalidate all saved/restored pages to PoC
+
+On ARM64, swsusp_arch_suspend_exit() (arch/arm64/kernel/hibernate-asm.S) only
+executes `dc civac` on pages copied from `restore_pblist` (pages that collided
+with the boot kernel). However, get_buffer() in kernel/power/snapshot.c loads
+all non-colliding image pages (~95% of RAM) directly into their original page
+frames via the cached PAGE_KERNEL linear map without cleaning D-cache to PoC.
+Any non-coherent DMA engine or pgprot_noncached() mapping (such as NVIDIA GSP
+GSP_DMA_TARGET_NONCOHERENT_SYSTEM boot/heap descriptors) consequently reads
+stale uninitialized cold-boot DRAM after S4 resume. Likewise, during snapshot
+creation, clean cache lines speculatively prefetched via the linear map can
+shadow DRAM updates made via pgprot_noncached() or non-coherent DMA.
+
+Clean and invalidate each page to PoC (dcache_clean_inval_poc) on ARM64 in
+safe_copy_page() prior to snapshot copy (flushing dirty cached lines and
+discarding stale clean prefetched lines) and in hibernate_restore_protect_page()
+immediately after each image data or zero page is restored.
+---
+
+--- a/kernel/power/snapshot.c
++++ b/kernel/power/snapshot.c
+@@ -30,6 +30,18 @@
+ #include <linux/slab.h>
+ #include <linux/compiler.h>
+ #include <linux/ktime.h>
++#ifdef CONFIG_ARM64
++#include <asm/cacheflush.h>
++#endif
++
++static inline void hibernate_clean_inval_page_poc(void *addr)
++{
++#ifdef CONFIG_ARM64
++	if (addr)
++		dcache_clean_inval_poc((unsigned long)addr,
++				       (unsigned long)addr + PAGE_SIZE);
++#endif
++}
+ #include <linux/set_memory.h>
+ 
+ #include <linux/uaccess.h>
+@@ -60,6 +72,7 @@
+ 
+ static inline int __must_check hibernate_restore_protect_page(void *page_address)
+ {
++	hibernate_clean_inval_page_poc(page_address);
+ 	if (hibernate_restore_protection_active)
+ 		return set_memory_ro((unsigned long)page_address, 1);
+ 	return 0;
+@@ -74,7 +87,11 @@
+ #else
+ static inline void hibernate_restore_protection_begin(void) {}
+ static inline void hibernate_restore_protection_end(void) {}
+-static inline int __must_check hibernate_restore_protect_page(void *page_address) {return 0; }
++static inline int __must_check hibernate_restore_protect_page(void *page_address)
++{
++	hibernate_clean_inval_page_poc(page_address);
++	return 0;
++}
+ static inline int hibernate_restore_unprotect_page(void *page_address) {return 0; }
+ #endif /* CONFIG_STRICT_KERNEL_RWX  && CONFIG_ARCH_HAS_SET_MEMORY */
+ 
+@@ -1454,9 +1471,11 @@
+ 	bool zeros_only;
+ 
+ 	if (kernel_page_present(s_page)) {
++		hibernate_clean_inval_page_poc(page_address(s_page));
+ 		zeros_only = do_copy_page(dst, page_address(s_page));
+ 	} else {
+ 		hibernate_map_page(s_page);
++		hibernate_clean_inval_page_poc(page_address(s_page));
+ 		zeros_only = do_copy_page(dst, page_address(s_page));
+ 		hibernate_unmap_page(s_page);
+ 	}

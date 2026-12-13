@@ -1,0 +1,157 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] usb: xhci-mtk-v2: preserve CTRL2_IP_DEV_PDN and full IP reset across S4 restore
+
+After S4 hibernation restore (xhci_plat_restore -> power_lost=true), subsequent
+hibernation/sleep attempts fail on all four NVDA8000 controllers with:
+  xhci-hcd NVDA8000:0x: xHCI sleep failed
+  xhci-hcd NVDA8000:0x: PM: dpm_run_callback(): acpi_subsys_freeze returns -110
+
+Root cause:
+1. When SSPM power-gates NVDA8000 (or across cold-boot S4 restore), IPPC
+   registers reset to power-on defaults with IPPC_IP_PW_CTRL2.CTRL2_IP_DEV_PDN
+   cleared (device-mode IP powered on, which blocks STS1_IP_SLEEP).
+2. xhci_mtk_exit_lps() neither restored CTRL2_IP_DEV_PDN nor waited for
+   STS1_REF_RST / STS1_SYS125_RST / STS1_U3_MAC_RST before writing ext_mac_base
+   (including TRC_HCRST_RXDETECT_EN) ahead of xhci_resume(power_lost=true)'s
+   HCRST.
+
+Fix by:
+- Running the full cold-boot IP reset + usb3_ippc_enable() + usb3_mac_ext_init()
+  sequence via xhci_mtk_restore_hw() when power_lost is true, and re-asserting
+  CTRL2_IP_DEV_PDN after HCRST.
+- Preserving CTRL2_IP_DEV_PDN and full clock/reset readiness in
+  usb3_ippc_exit_lps() and usb3_ippc_enter_lps(), with a port-disable fallback
+  in usb3_ippc_enter_lps() if a port link state machine holds MAC clocks active.
+---
+
+--- a/drivers/usb/host/xhci-mtk-v2.h
++++ b/drivers/usb/host/xhci-mtk-v2.h
+@@ -45,6 +45,8 @@
+ 
+ #if IS_ENABLED(CONFIG_USB_XHCI_MTK_V2)
+ int xhci_mtk_exit_lps(struct xhci_hcd *xhci);
++int xhci_mtk_restore_hw(struct xhci_hcd *xhci);
++void xhci_mtk_post_reset_init(struct xhci_hcd *xhci);
+ int xhci_mtk_enter_lps(struct xhci_hcd *xhci);
+ int xhci_mtk_prepare_hw(struct xhci_hcd *xhci);
+ void xhci_mtk_release_hw(struct xhci_hcd *xhci, bool hw_accessible);
+@@ -58,6 +60,14 @@
+ 	return 0;
+ }
+ 
++static inline int xhci_mtk_restore_hw(struct xhci_hcd *xhci)
++{
++	return 0;
++}
++
++static inline void xhci_mtk_post_reset_init(struct xhci_hcd *xhci)
++{}
++
+ static inline int xhci_mtk_enter_lps(struct xhci_hcd *xhci)
+ {
+ 	return 0;
+--- a/drivers/usb/host/xhci-mtk-v2.c
++++ b/drivers/usb/host/xhci-mtk-v2.c
+@@ -612,6 +612,9 @@
+ 	u32 i;
+ 	int status;
+ 
++	// Ensure device-mode IP stays powered down, otherwise STS1_IP_SLEEP never asserts
++	usb_set_bits(ibase, IPPC_IP_PW_CTRL2, CTRL2_IP_DEV_PDN);
++
+ 	// power down u3 ports
+ 	for (i = 0; i < priv->u3port_cnt; i++) {
+ 		if (BIT(i) & priv->u3port_disable_mask)
+@@ -627,7 +630,13 @@
+ 	// power down host ip
+ 	usb_set_bits(ibase, IPPC_IP_PW_CTRL1, CTRL1_IP_HOST_PDN);
+ 
+-	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, STS1_IP_SLEEP, 10);
++	status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, STS1_IP_SLEEP, 20);
++	if (status) {
++		// Force port disable as well if a port link state machine after HCRST
++		// is holding MAC clocks active (both PDN and DIS are cleared on resume).
++		usb3_ippc_disable(priv);
++		status = usb_read_poll_timeout(ibase, IPPC_IP_PW_STS1, STS1_IP_SLEEP, 30);
++	}
+ 	if (status)
+ 		dev_err(priv->dev, " xHCI sleep failed\n");
+ 
+@@ -646,8 +655,9 @@
+ 	dev_info(priv->dev, " ip-sleep %d\n",
+ 		!!(usb_read(ibase, IPPC_IP_PW_STS1) & STS1_IP_SLEEP));
+ 
+-	// clear reset
++	// clear reset and keep device-mode IP powered down across pwrap D3->D0
+ 	usb_clr_bits(ibase, IPPC_IP_PW_CTRL0, CTRL0_IP_SW_RST);
++	usb_set_bits(ibase, IPPC_IP_PW_CTRL2, CTRL2_IP_DEV_PDN);
+ 
+ 	// disable ck gate
+ 	usb_clr_bits(ibase, IPPC_CSR_CK_CTRL, CK_CSR_BUS_CK_GATE_EN | CK_PHY_BUS_CK_GATE_EN);
+@@ -802,6 +812,42 @@
+ 	return xhci_mtk_restore_local(priv);
+ }
+ 
++int xhci_mtk_restore_hw(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++	int ret;
++
++	dev_dbg(priv->dev, " %s\n", __func__);
++
++	ret = mtk_pwrap_dev_resume(priv->pwrap_cfg, 0);
++	if (ret) {
++		dev_err(priv->dev, "pwrap resume failed (%d)\n", ret);
++		return ret;
++	}
++
++	sphy_power_on(&priv->sphy);
++	usb3_ip_reset(priv);
++	usb3_ippc_get_port_cnt(priv);
++
++	ret = usb3_ippc_enable(priv);
++	if (ret) {
++		u32 sts = usb_read(priv->ippc_base, IPPC_IP_PW_STS1);
++		if ((sts & (STS1_SYSPLL_STABLE | STS1_XHCI_RST)) !=
++		    (STS1_SYSPLL_STABLE | STS1_XHCI_RST))
++			return ret;
++	}
++
++	usb3_mac_ext_init(priv);
++	return 0;
++}
++
++void xhci_mtk_post_reset_init(struct xhci_hcd *xhci)
++{
++	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
++
++	usb_set_bits(priv->ippc_base, IPPC_IP_PW_CTRL2, CTRL2_IP_DEV_PDN);
++}
++
+ int xhci_mtk_enter_lps(struct xhci_hcd *xhci)
+ {
+ 	struct xhci_plat_priv *priv = xhci_to_priv(xhci);
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -733,7 +733,10 @@
+ 	}
+ 
+ 	if (priv->is_mtk_v2) {
+-		ret = xhci_mtk_exit_lps(xhci);
++		if (power_lost || priv->power_lost)
++			ret = xhci_mtk_restore_hw(xhci);
++		else
++			ret = xhci_mtk_exit_lps(xhci);
+ 		if (ret)
+ 			goto hc_inaccessible;
+ 	}
+@@ -755,6 +758,9 @@
+ 		goto disable_clks;
+ 	}
+ 
++	if (priv->is_mtk_v2 && (power_lost || priv->power_lost))
++		xhci_mtk_post_reset_init(xhci);
++
+ 	ret = xhci_priv_post_resume_quirk(hcd);
+ 	if (ret)
+ 		goto disable_clks;

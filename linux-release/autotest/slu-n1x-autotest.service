@@ -1,0 +1,14 @@
+[Unit]
+Description=Surface Laptop Ultra + NVIDIA N1X Automated Bring-Up Test Suite
+After=local-fs.target systemd-udev-settle.service systemd-modules-load.service network.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-inhibit --what=handle-power-key:handle-suspend-key:handle-hibernate-key:handle-lid-switch --who=slu-n1x-autotest --why="Automated S4 hibernation test" /usr/local/sbin/slu-n1x-autotest.sh
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

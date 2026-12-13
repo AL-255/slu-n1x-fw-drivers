@@ -1,0 +1,475 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] arm64/hibernate, PM/hibernate, irqchip/gic-v3, its: PoC page clean & GICv4.1 S4 restore
+
+Fix S4 hibernation (both disk=test_resume and cold-boot S4 resume) on NVIDIA N1X
+(GICv4.1 with memory-backed collections where GITS_TYPER.HCC == 0):
+
+1. arch/arm64/kernel/hibernate-asm.S:
+   - Clean all restored pages to PoC (dc civac) instead of PoU (dc cvau) so
+     non-coherent/uncached mappings (such as NVIDIA GSP pSRMetaDescriptor
+     allocated with NV_MEMORY_UNCACHED) observe restored image data in DRAM.
+2. include/linux/suspend.h & kernel/power/hibernate.c:
+   - Export pm_hibernation_mode_is_test_resume() so Zero-FB iGPU drivers can
+     distinguish non-cold-reset hibernation test_resume (WPR intact in DRAM)
+     from cold-reset S4 hibernation (reboot/shutdown/platform).
+3. drivers/irqchip/irq-gic-v3.c:
+   - Add syscore save/restore for GICD SPI and Extended SPI group, config,
+     pending, priority, affinity routing, and enable registers, plus boot CPU
+     GICR0 SGI/PPI state and ICC_*_EL1 system registers across S4 resume.
+   - Clear ~ispendr via GICD_ICPENDR / GICD_ICPENDRnE / GICR_ICPENDR0 right
+     after restoring ICFGR so reprogramming edge-triggered GPIOs (such as the
+     MSHW0040 power button) does not latch a spurious pending edge interrupt.
+4. drivers/irqchip/irq-gic-v3-its.c:
+   - Unconditionally resynchronize GICR0 LPI property/pending/vPE tables in
+     its_restore_enable() (handling both clearable and sticky-RES1
+     GICR_CTLR.EnableLPIs cleanly).
+   - Flush restored LPI property table and ITT tables to PoC and always run
+     its_cpu_init_collection() on the boot CPU even when GITS_TYPER.HCC == 0.
+---
+
+--- a/arch/arm64/kernel/hibernate-asm.S
++++ b/arch/arm64/kernel/hibernate-asm.S
+@@ -72,7 +72,7 @@
+ 	sub	x3, x2, #1
+ 	bic	x4, x10, x3
+ 2:	/* clean D line / unified line */
+-alternative_insn "dc cvau, x4",  "dc civac, x4",  ARM64_WORKAROUND_CLEAN_CACHE
++	dc	civac, x4
+ 	add	x4, x4, x2
+ 	cmp	x4, x1
+ 	b.lo	2b
+--- a/include/linux/suspend.h
++++ b/include/linux/suspend.h
+@@ -426,6 +426,12 @@
+ 
+ int arch_resume_nosmt(void);
+ 
++#ifdef CONFIG_HIBERNATION
++bool pm_hibernation_mode_is_test_resume(void);
++#else
++static inline bool pm_hibernation_mode_is_test_resume(void) { return false; }
++#endif
++
+ #ifdef CONFIG_HIBERNATION_SNAPSHOT_DEV
+ int is_hibernate_resume_dev(dev_t dev);
+ #else
+--- a/kernel/power/hibernate.c
++++ b/kernel/power/hibernate.c
+@@ -91,6 +91,15 @@
+ EXPORT_SYMBOL_GPL(pm_hibernation_mode_is_suspend);
+ #endif
+ 
++/**
++ * pm_hibernation_mode_is_test_resume - Check if hibernation mode is test_resume
++ */
++bool pm_hibernation_mode_is_test_resume(void)
++{
++	return hibernation_mode == HIBERNATION_TEST_RESUME;
++}
++EXPORT_SYMBOL_GPL(pm_hibernation_mode_is_test_resume);
++
+ bool hibernate_acquire(void)
+ {
+ 	return atomic_add_unless(&hibernate_atomic, -1, 0);
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -21,6 +21,7 @@
+ #include <linux/refcount.h>
+ #include <linux/slab.h>
+ #include <linux/iopoll.h>
++#include <linux/syscore_ops.h>
+ 
+ #include <linux/irqchip.h>
+ #include <linux/irqchip/arm-gic-common.h>
+@@ -1507,6 +1508,175 @@
+ static inline void gic_cpu_pm_init(void) { }
+ #endif /* CONFIG_CPU_PM */
+ 
++#ifdef CONFIG_HIBERNATION
++static inline u64 gic_s4_read_irouter(const void __iomem *c)
++{
++#ifdef CONFIG_64BIT
++	return readq_relaxed(c);
++#else
++	return ((u64)readl_relaxed(c + 4) << 32) | readl_relaxed(c);
++#endif
++}
++
++struct gic_v3_s4_state {
++	bool valid;
++	u32 ctlr;
++	u32 igroupr[32];
++	u32 isenabler[32];
++	u32 ispendr[32];
++	u32 icfgr[64];
++	u32 ipriorityr[256];
++	u64 irouter[1020];
++	u32 igroupr_e[32];
++	u32 isenabler_e[32];
++	u32 ispendr_e[32];
++	u32 icfgr_e[64];
++	u32 ipriorityr_e[256];
++	u64 irouter_e[1024];
++	u32 r_igroupr[3];
++	u32 r_isenabler[3];
++	u32 r_ispendr[3];
++	u32 r_icfgr[6];
++	u32 r_ipriorityr[24];
++};
++
++static struct gic_v3_s4_state gic_s4;
++
++static int gic_v3_syscore_suspend(void *data)
++{
++	void __iomem *base = gic_data.dist_base;
++	void __iomem *rbase = gic_data_rdist_sgi_base();
++	unsigned int i, line_nr = GIC_LINE_NR, espi_nr = GIC_ESPI_NR;
++	unsigned int r_nr = min_t(unsigned int, gic_data.ppi_nr + SGI_NR, 96U);
++
++	gic_s4.ctlr = readl_relaxed(base + GICD_CTLR);
++
++	for (i = 32; i < line_nr; i += 32) {
++		gic_s4.igroupr[i / 32] = readl_relaxed(base + GICD_IGROUPR + i / 8);
++		gic_s4.isenabler[i / 32] = readl_relaxed(base + GICD_ISENABLER + i / 8);
++		gic_s4.ispendr[i / 32] = readl_relaxed(base + GICD_ISPENDR + i / 8);
++	}
++	for (i = 32; i < line_nr; i += 16)
++		gic_s4.icfgr[i / 16] = readl_relaxed(base + GICD_ICFGR + i / 4);
++	for (i = 32; i < line_nr; i += 4)
++		gic_s4.ipriorityr[i / 4] = readl_relaxed(base + GICD_IPRIORITYR + i);
++	for (i = 32; i < line_nr; i++)
++		gic_s4.irouter[i] = gic_s4_read_irouter(base + GICD_IROUTER + i * 8);
++
++	for (i = 0; i < espi_nr; i += 32) {
++		gic_s4.igroupr_e[i / 32] = readl_relaxed(base + GICD_IGROUPRnE + i / 8);
++		gic_s4.isenabler_e[i / 32] = readl_relaxed(base + GICD_ISENABLERnE + i / 8);
++		gic_s4.ispendr_e[i / 32] = readl_relaxed(base + GICD_ISPENDRnE + i / 8);
++	}
++	for (i = 0; i < espi_nr; i += 16)
++		gic_s4.icfgr_e[i / 16] = readl_relaxed(base + GICD_ICFGRnE + i / 4);
++	for (i = 0; i < espi_nr; i += 4)
++		gic_s4.ipriorityr_e[i / 4] = readl_relaxed(base + GICD_IPRIORITYRnE + i);
++	for (i = 0; i < espi_nr; i++)
++		gic_s4.irouter_e[i] = gic_s4_read_irouter(base + GICD_IROUTERnE + i * 8);
++
++	for (i = 0; i < r_nr; i += 32) {
++		gic_s4.r_igroupr[i / 32] = readl_relaxed(rbase + GICR_IGROUPR0 + i / 8);
++		gic_s4.r_isenabler[i / 32] = readl_relaxed(rbase + GICR_ISENABLER0 + i / 8);
++		gic_s4.r_ispendr[i / 32] = readl_relaxed(rbase + GICR_ISPENDR0 + i / 8);
++	}
++	for (i = 0; i < r_nr; i += 16)
++		gic_s4.r_icfgr[i / 16] = readl_relaxed(rbase + GICR_ICFGR0 + i / 4);
++	for (i = 0; i < r_nr; i += 4)
++		gic_s4.r_ipriorityr[i / 4] = readl_relaxed(rbase + GICR_IPRIORITYR0 + i);
++
++	gic_s4.valid = true;
++	return 0;
++}
++
++static void gic_v3_syscore_resume(void *data)
++{
++	void __iomem *base = gic_data.dist_base;
++	void __iomem *rbase = gic_data_rdist_sgi_base();
++	unsigned int i, line_nr = GIC_LINE_NR, espi_nr = GIC_ESPI_NR;
++	unsigned int r_nr = min_t(unsigned int, gic_data.ppi_nr + SGI_NR, 96U);
++
++	if (!gic_s4.valid)
++		return;
++
++	gic_cpu_sys_reg_enable();
++
++	writel_relaxed(0, base + GICD_CTLR);
++	gic_dist_wait_for_rwp();
++
++	for (i = 32; i < line_nr; i += 32) {
++		writel_relaxed(~0U, base + GICD_ICENABLER + i / 8);
++		writel_relaxed(~0U, base + GICD_ICACTIVER + i / 8);
++		writel_relaxed(gic_s4.igroupr[i / 32], base + GICD_IGROUPR + i / 8);
++	}
++	for (i = 32; i < line_nr; i += 16)
++		writel_relaxed(gic_s4.icfgr[i / 16], base + GICD_ICFGR + i / 4);
++	for (i = 32; i < line_nr; i += 32)
++		writel_relaxed(~gic_s4.ispendr[i / 32], base + GICD_ICPENDR + i / 8);
++	for (i = 32; i < line_nr; i += 4)
++		writel_relaxed(gic_s4.ipriorityr[i / 4], base + GICD_IPRIORITYR + i);
++
++	for (i = 0; i < espi_nr; i += 32) {
++		writel_relaxed(~0U, base + GICD_ICENABLERnE + i / 8);
++		writel_relaxed(~0U, base + GICD_ICACTIVERnE + i / 8);
++		writel_relaxed(gic_s4.igroupr_e[i / 32], base + GICD_IGROUPRnE + i / 8);
++	}
++	for (i = 0; i < espi_nr; i += 16)
++		writel_relaxed(gic_s4.icfgr_e[i / 16], base + GICD_ICFGRnE + i / 4);
++	for (i = 0; i < espi_nr; i += 32)
++		writel_relaxed(~gic_s4.ispendr_e[i / 32], base + GICD_ICPENDRnE + i / 8);
++	for (i = 0; i < espi_nr; i += 4)
++		writel_relaxed(gic_s4.ipriorityr_e[i / 4], base + GICD_IPRIORITYRnE + i);
++
++	writel_relaxed(gic_s4.ctlr, base + GICD_CTLR);
++	gic_dist_wait_for_rwp();
++
++	for (i = 32; i < line_nr; i++)
++		gic_write_irouter(gic_s4.irouter[i], base + GICD_IROUTER + i * 8);
++	for (i = 0; i < espi_nr; i++)
++		gic_write_irouter(gic_s4.irouter_e[i], base + GICD_IROUTERnE + i * 8);
++
++	for (i = 32; i < line_nr; i += 32)
++		writel_relaxed(gic_s4.isenabler[i / 32], base + GICD_ISENABLER + i / 8);
++	for (i = 0; i < espi_nr; i += 32)
++		writel_relaxed(gic_s4.isenabler_e[i / 32], base + GICD_ISENABLERnE + i / 8);
++	gic_dist_wait_for_rwp();
++
++	gic_enable_redist(true);
++	for (i = 0; i < r_nr; i += 32) {
++		writel_relaxed(~0U, rbase + GICR_ICENABLER0 + i / 8);
++		writel_relaxed(gic_s4.r_igroupr[i / 32], rbase + GICR_IGROUPR0 + i / 8);
++	}
++	for (i = 0; i < r_nr; i += 16)
++		writel_relaxed(gic_s4.r_icfgr[i / 16], rbase + GICR_ICFGR0 + i / 4);
++	for (i = 0; i < r_nr; i += 32)
++		writel_relaxed(~gic_s4.r_ispendr[i / 32], rbase + GICR_ICPENDR0 + i / 8);
++	for (i = 0; i < r_nr; i += 4)
++		writel_relaxed(gic_s4.r_ipriorityr[i / 4], rbase + GICR_IPRIORITYR0 + i);
++	for (i = 0; i < r_nr; i += 32)
++		writel_relaxed(gic_s4.r_isenabler[i / 32], rbase + GICR_ISENABLER0 + i / 8);
++	gic_redist_wait_for_rwp();
++
++	gic_cpu_sys_reg_init();
++}
++
++static const struct syscore_ops gic_v3_syscore_ops = {
++	.suspend = gic_v3_syscore_suspend,
++	.resume = gic_v3_syscore_resume,
++};
++
++static struct syscore gic_v3_syscore = {
++	.ops = &gic_v3_syscore_ops,
++};
++
++static void gic_v3_syscore_init(void)
++{
++	register_syscore(&gic_v3_syscore);
++}
++#else
++static inline void gic_v3_syscore_init(void) { }
++#endif /* CONFIG_HIBERNATION */
++
+ static struct irq_chip gic_chip = {
+ 	.name			= "GICv3",
+ 	.irq_mask		= gic_mask_irq,
+@@ -2051,6 +2221,7 @@
+ 	gic_enable_nmi_support();
+ 	gic_smp_init();
+ 	gic_cpu_pm_init();
++	gic_v3_syscore_init();
+ 
+ 	if (gic_dist_supports_lpis()) {
+ 		its_init(handle, &gic_data.rdists, gic_data.domain, dist_prio_irq);
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -5038,12 +5038,150 @@
+ 	return err;
+ }
+ 
++static bool gic_rdists_supports_plpis(void);
++static cpumask_t its_s4_pending_cpus;
++
++static void its_rdist_restore_vlpis(bool is_boot_cpu)
++{
++	void __iomem *vlpi_base;
++	u64 val;
++
++	if (!gic_rdists->has_vlpis)
++		return;
++
++	vlpi_base = gic_data_rdist_vlpi_base();
++	if (gicr_read_vpendbaser(vlpi_base + GICR_VPENDBASER) & GICR_VPENDBASER_Valid)
++		gicr_write_vpendbaser(GICR_VPENDBASER_PendingLast,
++				      vlpi_base + GICR_VPENDBASER);
++
++	if (gic_rdists->has_rvpeid) {
++		val = inherit_vpe_l1_table_from_its();
++		if (!is_boot_cpu)
++			val &= ~GICR_VPROPBASER_4_1_Z;
++		if (val & GICR_VPROPBASER_4_1_VALID)
++			gicr_write_vpropbaser(val, vlpi_base + GICR_VPROPBASER);
++	} else {
++		val = (LPI_NRBITS - 1) & GICR_VPROPBASER_IDBITS_MASK;
++		gicr_write_vpropbaser(val, vlpi_base + GICR_VPROPBASER);
++		its_clear_vpend_valid(vlpi_base, 0, 0);
++	}
++}
++
++static void its_rdist_restore_lpis(bool is_boot_cpu)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	struct page *pend_page = gic_data_rdist()->pend_page;
++	u64 timeout = USEC_PER_SEC;
++	u64 prop_pa, pend_pa;
++	u64 val, tmp;
++
++	if (!rbase || !pend_page || !gic_rdists_supports_plpis())
++		return;
++	if ((gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED) ||
++	    (gic_data_rdist()->flags & RD_LOCAL_PENDTABLE_PREALLOCATED))
++		return;
++
++	val = readl_relaxed(rbase + GICR_CTLR);
++	if (val & GICR_CTLR_ENABLE_LPIS) {
++		val &= ~GICR_CTLR_ENABLE_LPIS;
++		writel_relaxed(val, rbase + GICR_CTLR);
++		dsb(sy);
++		while (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_RWP) {
++			if (!timeout--) {
++				pr_err("CPU%d: Timeout disabling LPIs on S4 restore\n",
++				       smp_processor_id());
++				return;
++			}
++			udelay(1);
++		}
++		/*
++		 * Per ARM IHI 0069H, it is IMPLEMENTATION DEFINED whether
++		 * GICR_CTLR.EnableLPIs becomes RES1 once set. If hardware keeps
++		 * EnableLPIs == 1, verify PROPBASER/PENDBASER already match and
++		 * still restore vLPIs + collection INVALL.
++		 */
++		if (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) {
++			prop_pa = gicr_read_propbaser(rbase + GICR_PROPBASER) & GENMASK_ULL(51, 12);
++			pend_pa = gicr_read_pendbaser(rbase + GICR_PENDBASER) & GENMASK_ULL(51, 16);
++			if (prop_pa != gic_rdists->prop_table_pa ||
++			    pend_pa != page_to_phys(pend_page)) {
++				pr_err("CPU%d: EnableLPIs is RES1 with mismatched LPI tables\n",
++				       smp_processor_id());
++			}
++			gic_flush_dcache_to_poc(page_address(pend_page), LPI_PENDBASE_SZ);
++			its_rdist_restore_vlpis(is_boot_cpu);
++			dsb(sy);
++			gic_data_rdist()->flags |= RD_LOCAL_LPI_ENABLED;
++			return;
++		}
++	}
++
++	memset(page_address(pend_page), 0, LPI_PENDBASE_SZ);
++	gic_flush_dcache_to_poc(page_address(pend_page), LPI_PENDBASE_SZ);
++
++	val = (gic_rdists->prop_table_pa |
++	       GICR_PROPBASER_InnerShareable |
++	       GICR_PROPBASER_RaWaWb |
++	       ((LPI_NRBITS - 1) & GICR_PROPBASER_IDBITS_MASK));
++	gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++	tmp = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PROPBASER_SHAREABILITY_MASK;
++	if ((tmp ^ val) & GICR_PROPBASER_SHAREABILITY_MASK) {
++		if (!(tmp & GICR_PROPBASER_SHAREABILITY_MASK)) {
++			val &= ~(GICR_PROPBASER_SHAREABILITY_MASK |
++				 GICR_PROPBASER_CACHEABILITY_MASK);
++			val |= GICR_PROPBASER_nC;
++			gicr_write_propbaser(val, rbase + GICR_PROPBASER);
++		}
++		gic_rdists->flags |= RDIST_FLAGS_PROPBASE_NEEDS_FLUSHING;
++	}
++
++	val = (page_to_phys(pend_page) |
++	       GICR_PENDBASER_InnerShareable |
++	       GICR_PENDBASER_RaWaWb);
++	gicr_write_pendbaser(val | GICR_PENDBASER_PTZ, rbase + GICR_PENDBASER);
++	tmp = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if (!rdists_support_shareable())
++		tmp &= ~GICR_PENDBASER_SHAREABILITY_MASK;
++	if (!(tmp & GICR_PENDBASER_SHAREABILITY_MASK)) {
++		val &= ~(GICR_PENDBASER_SHAREABILITY_MASK |
++			 GICR_PENDBASER_CACHEABILITY_MASK);
++		val |= GICR_PENDBASER_nC;
++		gicr_write_pendbaser(val | GICR_PENDBASER_PTZ, rbase + GICR_PENDBASER);
++	}
++
++	its_rdist_restore_vlpis(is_boot_cpu);
++
++	val = readl_relaxed(rbase + GICR_CTLR);
++	val |= GICR_CTLR_ENABLE_LPIS;
++	writel_relaxed(val, rbase + GICR_CTLR);
++	dsb(sy);
++	gic_data_rdist()->flags |= RD_LOCAL_LPI_ENABLED;
++}
++
++static void its_flush_restored_itts(struct its_node *its)
++{
++	struct its_device *its_dev;
++
++	list_for_each_entry(its_dev, &its->its_device_list, entry) {
++		if (its_dev->itt && its_dev->itt_sz)
++			gic_flush_dcache_to_poc(its_dev->itt, its_dev->itt_sz);
++	}
++}
++
+ static void its_restore_enable(void *data)
+ {
+ 	struct its_node *its;
++	int boot_cpu = smp_processor_id();
+ 	int ret;
+ 
+ 	raw_spin_lock(&its_lock);
++	cpumask_setall(&its_s4_pending_cpus);
++
++	if (gic_rdists && gic_rdists->prop_table_va)
++		gic_flush_dcache_to_poc(gic_rdists->prop_table_va, LPI_PROPBASE_SZ);
++
+ 	list_for_each_entry(its, &its_nodes, entry) {
+ 		void __iomem *base;
+ 		int i;
+@@ -5085,16 +5223,28 @@
+ 			its_write_baser(its, baser, baser->val);
+ 		}
+ 		writel_relaxed(its->ctlr_save, base + GITS_CTLR);
++	}
+ 
+-		/*
+-		 * Reinit the collection if it's stored in the ITS. This is
+-		 * indicated by the col_id being less than the HCC field.
+-		 * CID < HCC as specified in the GIC v3 Documentation.
+-		 */
+-		if (its->collections[smp_processor_id()].col_id <
+-		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)))
+-			its_cpu_init_collection(its);
++	/*
++	 * Resynchronize GICR0 LPI property/pending/vPE tables with the
++	 * restored kernel image.
++	 */
++	its_rdist_restore_lpis(true);
++
++	/*
++	 * Always re-initialize the boot CPU collection (even when HCC == 0 and
++	 * collections are memory-backed, since rewriting GITS_BASER drops the
++	 * ITS internal collection/device/ITT caches) and issue INVALL.
++	 */
++	list_for_each_entry(its, &its_nodes, entry) {
++		if (!(readl_relaxed(its->base + GITS_CTLR) & GITS_CTLR_ENABLE))
++			continue;
++
++		its_flush_restored_itts(its);
++		its_cpu_init_collection(its);
+ 	}
++
++	cpumask_clear_cpu(boot_cpu, &its_s4_pending_cpus);
+ 	raw_spin_unlock(&its_lock);
+ }
+ 
+@@ -5431,12 +5581,17 @@
+ int its_cpu_init(void)
+ {
+ 	if (!list_empty(&its_nodes)) {
++		int cpu = smp_processor_id();
++		bool s4_restore = cpumask_test_and_clear_cpu(cpu, &its_s4_pending_cpus);
+ 		int ret;
+ 
+ 		ret = redist_disable_lpis();
+ 		if (ret)
+ 			return ret;
+ 
++		if (s4_restore)
++			its_rdist_restore_lpis(false);
++
+ 		its_cpu_init_lpis();
+ 		its_cpu_init_collections();
+ 	}
