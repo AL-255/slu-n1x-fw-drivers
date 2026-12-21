@@ -255,6 +255,13 @@ class SurfaceWindow(Adw.ApplicationWindow):
         self.apply_btn.connect("clicked", self._on_apply_clicked)
         self.content_hdr.pack_end(self.apply_btn)
 
+        self.reset_hdr_btn = Gtk.Button(label="Reset to Default")
+        self.reset_hdr_btn.set_tooltip_text(
+            "Restore stock Surface Laptop Ultra N1X defaults (Balanced profile, 80% battery limit, unlocked clocks)"
+        )
+        self.reset_hdr_btn.connect("clicked", self._on_reset_defaults_clicked)
+        self.content_hdr.pack_end(self.reset_hdr_btn)
+
         content_toolbar.add_top_bar(self.content_hdr)
 
         self.stack = Gtk.Stack()
