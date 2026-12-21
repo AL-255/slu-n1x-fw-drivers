@@ -4,11 +4,15 @@
 #   LINUX_USER=myuser LINUX_PASS='MyPassword' bash /mnt/c/Users/<winuser>/github/slu-n1x-fw-drivers/linux-release/build-ubuntu-desktop-in-wsl.sh
 #
 # What this builds (staged under $WIN_WORK for deploy-ubuntu-and-grub.ps1):
-#   - Linux 7.0.14-slu-n1x with all 21 active N1X/Surface patches + Ubuntu 26.04 baseline kernel features
-#     (full iptables/ip6tables/nftables/conntrack/NAT, containers/cgroups/namespaces, WireGuard/VPN,
-#      SquashFS/FUSE/exFAT/NTFS3/Btrfs/dm-crypt/ZRAM, AppArmor, KVM, USB/HID, HID_HAPTIC, TER16x32 font)
-#   - Out-of-tree slu_n1x_carveout.ko + patched nvidia-open 620.73.04 (auto-loaded in order after carveout)
-#   - 10 GiB ext4 Ubuntu 26.04.1 ARM64 Desktop image (auto-expands online to full partition on first boot)
+#   - Linux 7.0.14-slu-n1x with all 30 active N1X/Surface kernel patches (0001-0033, zero-fuzz) +
+#     Ubuntu 26.04 baseline kernel features (full iptables/ip6tables/nftables/conntrack/NAT,
+#     containers/cgroups/namespaces, WireGuard/VPN, SquashFS/FUSE/exFAT/NTFS3/Btrfs/dm-crypt/ZRAM,
+#     AppArmor/Landlock/Yama, KVM, UDMABUF, USB4 platform NHI, SAM HID UCSI, SCP0/SPI-HID sensor hub,
+#     HID_HAPTIC, HDA ACPI HDMI/DP audio, SoundWire Link 0, TER16x32 2x HiDPI console font)
+#   - Out-of-tree slu_n1x_carveout.ko + patched nvidia-open 620.73.04 (0017 + 0030, auto-loaded after carveout)
+#   - Complete MT8901 SoundWire Link 0 ALSA UCM2 profile (quad speakers, headphones, calibrated studio mics)
+#     + GB20B Wayland/EGL/udev/CPPC anti-stutter & power-management configuration + first-boot S4 /swapfile
+#   - 12 GiB ext4 Ubuntu 26.04.1 ARM64 Desktop image (auto-expands online to full partition on first boot)
 #   - Standalone ARM64 GRUB (grubaa64.efi + grub.cfg without Plymouth `splash`, with `exit` for Windows Boot Manager)
 set -euo pipefail
 
@@ -23,7 +27,7 @@ WIN_IMG="${WIN_WORK}/slu-rootfs.img"
 LINUX_USER="${LINUX_USER:-ubuntu}"
 LINUX_PASS="${LINUX_PASS:-ubuntu}"
 LINUX_HOSTNAME="${LINUX_HOSTNAME:-slu-n1x-ubuntu}"
-IMG_SIZE="${IMG_SIZE:-10G}"
+IMG_SIZE="${IMG_SIZE:-12G}"
 
 BUILD_ROOT="/root/slu-build"
 KSRC="${BUILD_ROOT}/linux-n1x"
@@ -66,7 +70,7 @@ apt-get install -y -qq --no-install-recommends \
     grub-efi-arm64-bin \
     nvidia-kernel-source-620-open nvidia-firmware-620-620.73.04
 
-echo "=== [2/9] Extracting NVIDIA/NV-Kernels (26.04_linux-nvidia-bos) & applying patches 0001-0023 ==="
+echo "=== [2/9] Extracting NVIDIA/NV-Kernels (26.04_linux-nvidia-bos) & applying patches 0001-0033 ==="
 mkdir -p "${BUILD_ROOT}" "${MNT}" "${STAGE}"
 if [ ! -d "${KSRC}/drivers" ]; then
     rm -rf "${KSRC}"
@@ -75,41 +79,23 @@ if [ ! -d "${KSRC}/drivers" ]; then
 fi
 
 cd "${KSRC}"
-for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23}-*.patch; do
+for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33}-*.patch; do
     [ -f "$p" ] || continue
     echo "Applying $(basename "$p")..."
-    patch -p1 --fuzz=0 --forward --batch --dry-run < "$p" >/dev/null 2>&1 && patch -p1 --fuzz=0 --forward --batch < "$p" || \
+    if ! patch -p1 -R --dry-run -f < "$p" >/dev/null 2>&1; then
+        patch -p1 --fuzz=0 --forward --batch < "$p"
+    else
         echo "  (already applied: $(basename "$p"))"
+    fi
 done
 
-# Ensure Microsoft Surface Laptop Ultra DMI entry exists in drivers/acpi/osi.c
-python3 - <<'PYEOF'
-from pathlib import Path
-p = Path("/root/slu-build/linux-n1x/drivers/acpi/osi.c")
-src = p.read_text()
-if "Microsoft Surface Laptop Ultra" not in src:
-    anchor = "static const struct dmi_system_id acpi_osi_dmi_table[] __initconst = {\n"
-    entry = """\t{
-\t.callback = dmi_disable_osi_win11_22h2,
-\t.ident = "Microsoft Surface Laptop Ultra",
-\t.matches = {
-\t\tDMI_MATCH(DMI_SYS_VENDOR, "Microsoft Corporation"),
-\t\tDMI_MATCH(DMI_PRODUCT_NAME, "Microsoft Surface Laptop Ultra"),
-\t\t},
-\t},
-"""
-    assert anchor in src, "acpi_osi_dmi_table anchor not found in drivers/acpi/osi.c"
-    p.write_text(src.replace(anchor, anchor + entry, 1))
-    print("Added Microsoft Surface Laptop Ultra DMI entry to drivers/acpi/osi.c")
-PYEOF
-
-echo "=== [3/9] Configuring kernel (7.0.14-slu-n1x + Ubuntu 26.04 baseline features) ==="
+echo "=== [3/9] Configuring kernel (7.0.14-slu-n1x + Ubuntu 26.04 baseline + full peripheral set) ==="
 if [ ! -f .config ] || ! grep -q '^CONFIG_DEVICE_PRIVATE=y' .config; then
     make defconfig
 fi
 scripts/config --set-str LOCALVERSION "-slu-n1x"
 
-# Core Surface Laptop Ultra + N1X hardware & platform options
+# Core Surface Laptop Ultra + N1X hardware, USB4/UCSI, Audio, Sensor Hub & Wayland dmabuf options
 scripts/config \
     --enable ARM64_4K_PAGES \
     --disable ARM64_64K_PAGES \
@@ -135,6 +121,7 @@ scripts/config \
     --enable SPARSEMEM_VMEMMAP \
     --enable ZONE_DEVICE \
     --enable DEVICE_PRIVATE \
+    --enable UDMABUF \
     --enable AUTOFS_FS \
     --enable TMPFS_POSIX_ACL \
     --enable TMPFS_XATTR \
@@ -168,6 +155,7 @@ scripts/config \
     --enable PINCTRL_MT8901 \
     --enable MTK_SSPM_CI \
     --enable MTK_POWER_WRAP \
+    --enable MTK_SCP_ACPI \
     --enable BLK_DEV_NVME \
     --enable NVME_CORE \
     --enable USB_XHCI_HCD \
@@ -175,14 +163,37 @@ scripts/config \
     --enable USB_XHCI_MTK \
     --enable USB_XHCI_MTK_V2 \
     --enable USB4 \
+    --module USB4_PLATFORM_NHI \
     --enable TYPEC \
-    --enable TYPEC_UCSI \
-    --enable UCSI_ACPI \
+    --module TYPEC_TCPM \
+    --module TYPEC_UCSI \
+    --module UCSI_ACPI \
+    --module UCSI_SURFACE_HID \
+    --module TYPEC_DP_ALTMODE \
+    --enable HIDRAW \
     --enable HID_GENERIC \
     --enable HID_HAPTIC \
     --enable I2C_HID \
     --enable I2C_HID_ACPI \
-    --enable HID_MULTITOUCH \
+    --module SPI_HID \
+    --module SPI_HID_ACPI \
+    --enable IIO \
+    --enable IIO_BUFFER \
+    --enable IIO_TRIGGER \
+    --module IIO_KFIFO_BUF \
+    --module IIO_TRIGGERED_BUFFER \
+    --module HID_SENSOR_HUB \
+    --module HID_SENSOR_CUSTOM_SENSOR \
+    --module HID_SENSOR_IIO_COMMON \
+    --module HID_SENSOR_IIO_TRIGGER \
+    --module HID_SENSOR_ALS \
+    --module HID_SENSOR_PROX \
+    --module HID_SENSOR_ACCEL_3D \
+    --module HID_SENSOR_GYRO_3D \
+    --module HID_SENSOR_MAGNETOMETER_3D \
+    --module HID_SENSOR_INCLINOMETER_3D \
+    --module HID_SENSOR_DEVICE_ROTATION \
+    --module HID_MULTITOUCH \
     --enable INPUT_EVDEV \
     --enable SURFACE_PLATFORMS \
     --enable SURFACE_AGGREGATOR_BUS \
@@ -212,19 +223,27 @@ scripts/config \
     --enable BT_RFCOMM_TTY \
     --module BT_BNEP \
     --module BT_HIDP \
+    --enable MMC \
+    --enable MMC_BLOCK \
     --module MISC_RTSX_PCI \
     --module MMC_REALTEK_PCI \
     --enable SOUND \
     --enable SND \
     --enable SND_SOC \
+    --module SND_HRTIMER \
+    --module SND_HDA_INTEL \
+    --module SND_HDA_ACPI \
+    --module SND_HDA_CODEC_HDMI \
+    --module SND_HDA_CODEC_HDMI_NVIDIA \
+    --module SND_HDA_GENERIC \
+    --module SND_HDA_TEGRA \
     --module SOUNDWIRE \
     --module SOUNDWIRE_MTK \
     --module SOUNDWIRE_MTK_MT8901_CLK \
     --module SND_SOC_MT8901 \
     --module SND_SOC_MT8901_LEGACY_SDW_MACH \
     --module SND_SOC_RT721_SDCA_SDW \
-    --module SND_SOC_RT1320_SDW \
-    --module SND_HDA_TEGRA
+    --module SND_SOC_RT1320_SDW
 
 # Ubuntu 26.04 Baseline: Netfilter, iptables (nft + legacy), ip6tables, nftables, conntrack, NAT, ipset, IPVS
 scripts/config \
@@ -479,7 +498,7 @@ scripts/config \
     --module PPP_MPPE \
     --module PPPOE
 
-# Ubuntu 26.04 Baseline: Filesystems, Storage, DM/LUKS, ZRAM, Security, Virtualization, USB/Peripherals
+# Ubuntu 26.04 Baseline: Filesystems, Storage, DM/LUKS, ZRAM, Security/LSM, Virtualization, USB/Peripherals
 scripts/config \
     --enable SQUASHFS \
     --enable SQUASHFS_XZ \
@@ -512,6 +531,8 @@ scripts/config \
     --enable CRYPTO_SHA256 \
     --enable CRYPTO_SHA512 \
     --enable SECURITY \
+    --enable SECURITY_LANDLOCK \
+    --enable SECURITY_YAMA \
     --enable SECURITY_NETWORK \
     --enable NETWORK_SECMARK \
     --enable SECURITY_APPARMOR \
@@ -526,6 +547,7 @@ scripts/config \
     --module VHOST_VSOCK \
     --module UHID \
     --module INPUT_UINPUT \
+    --module INPUT_JOYDEV \
     --module HID_APPLE \
     --module HID_LOGITECH \
     --module HID_LOGITECH_DJ \
@@ -553,7 +575,9 @@ scripts/config \
     --enable MEDIA_USB_SUPPORT \
     --module USB_VIDEO_CLASS \
     --enable RFKILL \
+    --enable NEW_LEDS \
     --enable LEDS_CLASS \
+    --enable LEDS_TRIGGERS \
     --enable BACKLIGHT_CLASS_DEVICE \
     --module JOYSTICK_XPAD \
     --disable DEBUG_INFO \
@@ -561,15 +585,35 @@ scripts/config \
     --disable DEBUG_INFO_BTF
 
 make olddefconfig
-
+if grep -q "CONFIG_SECURITY_APPARMOR=y" .config; then
+    scripts/config --set-str LSM "landlock,lockdown,yama,loadpin,safesetid,apparmor,ipe,bpf"
+fi
 # Note: scripts/config ignores lowercase 'x' in FONT_TER16x32; set directly in .config!
 sed -i 's/# CONFIG_FONT_TER16x32 is not set/CONFIG_FONT_TER16x32=y/' .config
 make olddefconfig
 
-for sym in CONFIG_HIBERNATION=y CONFIG_DEVICE_PRIVATE=y CONFIG_ZONE_DEVICE=y CONFIG_FONT_TER16x32=y CONFIG_PINCTRL_MT8901=y CONFIG_MTK_POWER_WRAP=y CONFIG_BLK_DEV_NVME=y CONFIG_NETFILTER=y CONFIG_HID_HAPTIC=y CONFIG_IPV6=y; do
+for sym in \
+    CONFIG_HIBERNATION=y \
+    CONFIG_DEVICE_PRIVATE=y \
+    CONFIG_ZONE_DEVICE=y \
+    CONFIG_UDMABUF=y \
+    CONFIG_FONT_TER16x32=y \
+    CONFIG_PINCTRL_MT8901=y \
+    CONFIG_MTK_POWER_WRAP=y \
+    CONFIG_MTK_SCP_ACPI=y \
+    CONFIG_BLK_DEV_NVME=y \
+    CONFIG_NETFILTER=y \
+    CONFIG_HID_HAPTIC=y \
+    CONFIG_IPV6=y \
+    CONFIG_SND_HDA_ACPI=m \
+    CONFIG_SPI_HID_ACPI=m \
+    CONFIG_USB4_PLATFORM_NHI=m \
+    CONFIG_UCSI_SURFACE_HID=m \
+    CONFIG_HID_MICROSOFT=m \
+    CONFIG_MMC_REALTEK_PCI=m
+do
     grep -q "^${sym}$" .config || { echo "FATAL: Missing required Kconfig ${sym}" >&2; exit 1; }
 done
-grep -E '^(CONFIG_IP_NF_IPTABLES|CONFIG_NF_TABLES|CONFIG_WIREGUARD|CONFIG_SECURITY_APPARMOR|CONFIG_HID_HAPTIC|CONFIG_FONT_TER16x32)=' .config
 
 echo "=== [4/9] Building kernel Image & modules (-j${JOBS}) ==="
 make -j"${JOBS}" Image modules
@@ -579,9 +623,8 @@ echo "Built kernel release: ${KREL}"
 echo "=== [5/9] Building dynamic IORT RMR carveout module (slu_n1x_carveout.ko) ==="
 rm -rf "${CARVEOUT_DIR}"
 mkdir -p "${CARVEOUT_DIR}"
-cp -f "${REPO}/linux-release/modules/slu_n1x_carveout.c" "${CARVEOUT_DIR}/"
-cp -f "${REPO}/linux-release/modules/Makefile" "${CARVEOUT_DIR}/"
-sed -i 's/\r$//' "${CARVEOUT_DIR}/slu_n1x_carveout.c" "${CARVEOUT_DIR}/Makefile"
+tr -d '\015' < "${REPO}/linux-release/modules/slu_n1x_carveout.c" > "${CARVEOUT_DIR}/slu_n1x_carveout.c"
+tr -d '\015' < "${REPO}/linux-release/modules/Makefile" > "${CARVEOUT_DIR}/Makefile"
 make -C "${KSRC}" M="${CARVEOUT_DIR}" modules
 
 echo "=== [6/9] Patching & building nvidia-open 620.73.04 for GB20B (0x2E03) ==="
@@ -589,6 +632,7 @@ rm -rf "${NVSRC}"
 cp -a /usr/src/nvidia-620.73.04 "${NVSRC}"
 rm -f "${NVSRC}/nvidia/nv-kernel.o"
 patch -d "${NVSRC}" -p1 --fuzz=0 --forward --batch < "${REPO}/linux-release/patches/0017-nvidia-620-gb20b-suspend-and-shutdown.patch"
+patch -d "${NVSRC}" -p1 --fuzz=0 --forward --batch < "${REPO}/linux-release/patches/0030-nvidia-620-drm-usbc-dp-hotplug-and-oled-backlight.patch"
 python3 - <<'PYEOF'
 from pathlib import Path
 p = Path("/root/slu-build/nvidia-620.73.04/conftest.sh")
@@ -611,7 +655,9 @@ LOOP_DEV="$(losetup -f --show "${IMG}")"
 mount "${LOOP_DEV}" "${MNT}"
 
 tar -xzf "${UBUNTU_TAR}" -C "${MNT}"
-mkdir -p "${MNT}/boot" "${MNT}/boot/efi" "${MNT}/lib/modules/${KREL}/extra/nvidia" "${MNT}/lib/firmware/nvidia/620.73.04"
+mkdir -p "${MNT}/boot" "${MNT}/boot/efi" \
+         "${MNT}/lib/modules/${KREL}/extra/nvidia" \
+         "${MNT}/lib/firmware/nvidia/620.73.04"
 cp -f "${KSRC}/arch/arm64/boot/Image" "${MNT}/boot/vmlinuz-${KREL}"
 cp -f "${KSRC}/.config" "${MNT}/boot/config-${KREL}"
 cp -f "${KSRC}/System.map" "${MNT}/boot/System.map-${KREL}"
@@ -631,156 +677,13 @@ UUID=${ROOT_UUID} / ext4 errors=remount-ro 0 1
 /dev/nvme0n1p1 /boot/efi vfat umask=0077,nofail 0 2
 EOF
 
-mkdir -p "${MNT}/etc/modules-load.d" "${MNT}/etc/modprobe.d" \
-         "${MNT}/etc/libinput" \
-         "${MNT}/etc/systemd/sleep.conf.d" \
-         "${MNT}/etc/systemd/system" \
-         "${MNT}/usr/local/sbin"
-
-# Elan haptic touchpad (04F3:3358) pressurepad quirk & internal keyboard pairing for libinput
-cat > "${MNT}/etc/libinput/local-overrides.quirks" <<'EOF'
-# Microsoft Surface Laptop Ultra (N1X) input quirks
-
-[Elan Haptic Touchpad (04F3:3358)]
-MatchBus=i2c
-MatchVendor=0x04F3
-MatchProduct=0x3358
-MatchUdevType=touchpad
-AttrInputProp=+INPUT_PROP_PRESSUREPAD
-
-[Microsoft Surface Laptop Ultra Keyboard (045E:0CC7)]
-MatchBus=i2c
-MatchVendor=0x045E
-MatchProduct=0x0CC7
-MatchUdevType=keyboard
-AttrKeyboardIntegration=internal
+mkdir -p "${MNT}/etc/netplan"
+cat > "${MNT}/etc/netplan/01-network-manager-all.yaml" <<'EOF'
+network:
+  version: 2
+  renderer: NetworkManager
 EOF
-
-# Break systemd ordering cycle between nvidia-persistenced and systemd-backlight@backlight:nvidia_0
-cat > "${MNT}/etc/systemd/system/nvidia-persistenced.service" <<'EOF'
-[Unit]
-Description=NVIDIA Persistence Daemon
-Wants=syslog.target
-ConditionPathExists=/usr/bin/nvidia-persistenced
-StopWhenUnneeded=true
-
-[Service]
-Type=forking
-ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose
-ExecStopPost=/bin/rm -rf /var/run/nvidia-persistenced
-EOF
-
-cat > "${MNT}/etc/modules-load.d/slu-n1x.conf" <<'EOF'
-slu_n1x_carveout
-surface_aggregator
-surface_aggregator_registry
-surface_aggregator_hub
-surface_hid
-surface_kbd
-surface_battery
-surface_charger
-surface_fan
-surface_temp
-surface_platform_profile
-EOF
-
-# Auto-load nvidia-open strictly AFTER slu_n1x_carveout on every boot
-cat > "${MNT}/etc/modprobe.d/slu-n1x-nvidia-order.conf" <<'EOF'
-softdep nvidia pre: slu_n1x_carveout
-options nvidia NVreg_OpenRmEnableUnsupportedGpus=1 NVreg_RegistryDwords="RMSkipACPIBattCap=1"
-options nvidia_drm modeset=1 fbdev=1
-blacklist nouveau
-EOF
-
-cat > "${MNT}/etc/modules-load.d/99-nvidia.conf" <<'EOF'
-slu_n1x_carveout
-nvidia
-nvidia_modeset
-nvidia_drm
-EOF
-
-cat > "${MNT}/etc/systemd/sleep.conf.d/10-slu-n1x-s2idle.conf" <<'EOF'
-[Sleep]
-MemorySleepMode=s2idle
-EOF
-
-mkdir -p "${MNT}/lib/systemd/system-sleep"
-cat > "${MNT}/lib/systemd/system-sleep/10-slu-mt7925e" <<'EOF'
-#!/bin/sh
-case "$1/$2" in
-    pre/hibernate|pre/hybrid-sleep)
-        for dev in /sys/class/net/wl*; do
-            [ -e "$dev" ] || continue
-            iface="$(basename "$dev")"
-            if ip link show "$iface" 2>/dev/null | grep -q "state UP\|<.*UP.*>"; then
-                echo "$iface" > "/run/slu-wifi-was-up-${iface}"
-                ip link set "$iface" down 2>/dev/null || true
-            fi
-        done
-        ;;
-    post/hibernate|post/hybrid-sleep)
-        for f in /run/slu-wifi-was-up-*; do
-            [ -f "$f" ] || continue
-            iface="$(cat "$f" 2>/dev/null)"
-            rm -f "$f"
-            [ -n "$iface" ] && ip link set "$iface" up 2>/dev/null || true
-        done
-        ;;
-esac
-exit 0
-EOF
-chmod 0755 "${MNT}/lib/systemd/system-sleep/10-slu-mt7925e"
-
-# Online ext4 rootfs expansion on first boot
-cat > "${MNT}/usr/local/sbin/slu-n1x-resizefs.sh" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-ROOT_DEV="$(findmnt -n -o SOURCE /)"
-if [ -b "${ROOT_DEV}" ]; then
-    resize2fs "${ROOT_DEV}" || true
-    touch /var/lib/slu-n1x-resized
-fi
-EOF
-chmod +x "${MNT}/usr/local/sbin/slu-n1x-resizefs.sh"
-
-cat > "${MNT}/etc/systemd/system/slu-n1x-resizefs.service" <<'EOF'
-[Unit]
-Description=Expand Surface Laptop Ultra Linux ext4 rootfs to fill partition
-DefaultDependencies=no
-After=systemd-remount-fs.service
-Before=local-fs.target
-ConditionPathExists=!/var/lib/slu-n1x-resized
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/sbin/slu-n1x-resizefs.sh
-RemainAfterExit=yes
-
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Initramfs resume_offset helper (for S4 hibernation support if swapfile is configured)
-mkdir -p "${MNT}/etc/initramfs-tools/scripts/local-premount"
-cat > "${MNT}/etc/initramfs-tools/scripts/local-premount/00-slu-resume-offset" <<'EOF'
-#!/bin/sh
-PREREQ=""
-prereqs() { echo "$PREREQ"; }
-case ${1:-} in
-prereqs) prereqs; exit 0 ;;
-esac
-if [ -w /sys/power/resume_offset ]; then
-    for x in $(cat /proc/cmdline); do
-        case "$x" in
-        resume_offset=*)
-            echo "${x#resume_offset=}" > /sys/power/resume_offset 2>/dev/null || true
-            ;;
-        esac
-    done
-fi
-exit 0
-EOF
-chmod +x "${MNT}/etc/initramfs-tools/scripts/local-premount/00-slu-resume-offset"
+chmod 0600 "${MNT}/etc/netplan/01-network-manager-all.yaml"
 
 cp -f /etc/resolv.conf "${MNT}/etc/resolv.conf"
 if [ -f "${MNT}/etc/apt/sources.list.d/ubuntu.sources" ]; then
@@ -801,17 +704,27 @@ ln -sf /bin/true /usr/sbin/update-initramfs
 
 apt-get install -y -qq --no-install-recommends \
     systemd-sysv udev dbus initramfs-tools kmod sudo e2fsprogs dosfstools \
-    network-manager iproute2 iw wireless-regdb rfkill bluez \
+    network-manager network-manager-gnome iproute2 iw wireless-regdb wpasupplicant rfkill \
+    bluez gnome-bluetooth-sendto \
     iptables nftables ufw \
     openssh-server ca-certificates curl locales tzdata \
-    pciutils usbutils acpica-tools alsa-utils nvme-cli util-linux efibootmgr \
+    pciutils usbutils acpica-tools nvme-cli util-linux efibootmgr \
     evtest i2c-tools dmidecode linux-firmware \
-    nvidia-utils-620 libnvidia-gl-620 libnvidia-decode-620 libnvidia-encode-620 \
+    pipewire-audio wireplumber alsa-utils alsa-ucm-conf \
+    power-profiles-daemon upower iio-sensor-proxy fwupd bolt \
+    nvidia-kernel-common-620 \
+    nvidia-utils-620 libnvidia-gl-620 libnvidia-egl-wayland1 \
+    xserver-xorg-video-nvidia-620 \
+    libnvidia-compute-620 nvidia-compute-utils-620 \
+    libnvidia-decode-620 libnvidia-encode-620 libnvidia-fbc1-620 \
     libnvidia-extra-620 libnvidia-cfg1-620 \
-    power-profiles-daemon python3-minimal
+    mesa-utils vulkan-tools wayland-utils python3-minimal
 
-# Install Ubuntu 26.04 Desktop (GNOME/Wayland + PipeWire)
-apt-get install -y -qq ubuntu-desktop-minimal
+# Install Ubuntu 26.04 Desktop (GNOME/Wayland) while excluding unpatched DKMS/driver overrides
+apt-get install -y -qq \
+    ubuntu-desktop-minimal gdm3 gnome-shell ubuntu-session gnome-control-center \
+    dracut- cloud-init- kdump-tools- snapd- whoopsie- apport- apport-gtk- brltty- \
+    nvidia-dkms-620-open- nvidia-driver-620-open-
 
 rm -f /usr/sbin/policy-rc.d
 rm -f /usr/sbin/update-initramfs
@@ -820,18 +733,585 @@ dpkg-divert --local --rename --remove /usr/sbin/update-initramfs
 locale-gen en_US.UTF-8 || true
 update-locale LANG=en_US.UTF-8 || true
 
-useradd -m -s /bin/bash -G sudo,adm,cdrom,dip,plugdev,video,render,audio,input,netdev "${LINUX_USER}"
+if ! id -u "${LINUX_USER}" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash "${LINUX_USER}"
+fi
+for grp in sudo adm dialout cdrom dip audio video plugdev netdev render input bluetooth lpadmin; do
+    getent group "$grp" >/dev/null 2>&1 && usermod -aG "$grp" "${LINUX_USER}" || true
+done
 printf '%s:%s\n' "${LINUX_USER}" "${LINUX_PASS}" | chpasswd
 passwd -l root || true
 
-sed -i 's/^COMPRESS=.*/COMPRESS=gzip/' /etc/initramfs-tools/initramfs.conf || true
-systemctl enable NetworkManager.service ssh.service slu-n1x-resizefs.service gdm3.service || true
+install -d -m 0755 -o "${LINUX_USER}" -g "${LINUX_USER}" "/home/${LINUX_USER}/.config"
+printf 'yes\n' > "/home/${LINUX_USER}/.config/gnome-initial-setup-done"
+chown "${LINUX_USER}:${LINUX_USER}" "/home/${LINUX_USER}/.config/gnome-initial-setup-done"
 
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+CHROOT_EOF
+
+# Re-install patched kernel modules after apt-get to guarantee nothing overwrote them
+cp -f "${CARVEOUT_DIR}/slu_n1x_carveout.ko" "${MNT}/lib/modules/${KREL}/extra/"
+cp -f "${NVSRC}"/*.ko "${MNT}/lib/modules/${KREL}/extra/nvidia/"
+
+# Configure NVIDIA GB20B Wayland/GDM, SoundWire Link 0 UCM2, Peripherals, CPPC Power & First-Boot S4 Swap
+mkdir -p "${MNT}/etc/modules-load.d" "${MNT}/etc/modprobe.d" \
+         "${MNT}/etc/libinput" "${MNT}/etc/nvidia" "${MNT}/etc/udev/rules.d" \
+         "${MNT}/etc/systemd/sleep.conf.d" \
+         "${MNT}/etc/systemd/system/gdm.service.d" \
+         "${MNT}/etc/systemd/system/gdm3.service.d" \
+         "${MNT}/lib/systemd/system-sleep" \
+         "${MNT}/usr/local/sbin" \
+         "${MNT}/usr/share/glib-2.0/schemas" \
+         "${MNT}/usr/share/alsa/ucm2/MediaTek/mt8901-soundwir" \
+         "${MNT}/usr/share/alsa/ucm2/conf.d/mt8901-soundwir" \
+         "${MNT}/usr/share/alsa/ucm2/conf.d/hda-acpi" \
+         "${MNT}/usr/share/alsa/ucm2/conf.virt.d" \
+         "${MNT}/etc/initramfs-tools/scripts/local-premount"
+
+[ -d "${MNT}/etc/bluetooth" ] && chmod 0555 "${MNT}/etc/bluetooth" || true
+
+# 1. Load slu_n1x_carveout strictly before nvidia, plus Surface SAM, Audio, USB4/UCSI, Sensor Hub & SD
+cat > "${MNT}/etc/modules-load.d/00-slu-n1x.conf" <<'EOF'
+slu_n1x_carveout
+nvidia
+nvidia_modeset
+nvidia_drm
+nvidia_uvm
+snd_hda_acpi
+surface_aggregator
+surface_aggregator_registry
+surface_aggregator_hub
+surface_hid
+surface_kbd
+surface_battery
+surface_charger
+surface_fan
+surface_temp
+surface_platform_profile
+ucsi_surface_hid
+thunderbolt_platform
+hid_microsoft
+spi_hid
+spi_hid_acpi
+hid_sensor_hub
+hid_sensor_iio_common
+hid_sensor_trigger
+hid_sensor_als
+hid_sensor_accel_3d
+hid_sensor_gyro_3d
+hid_sensor_magn_3d
+hid_sensor_incl_3d
+hid_sensor_rotation
+hid_sensor_custom
+rtsx_pci_sdmmc
+uhid
+uinput
+EOF
+
+cat > "${MNT}/etc/modprobe.d/99-slu-n1x-nvidia.conf" <<'EOF'
+softdep nvidia pre: slu_n1x_carveout
+blacklist nouveau
+blacklist nova
+blacklist nova_core
+options nvidia NVreg_OpenRmEnableUnsupportedGpus=1 NVreg_UseKernelSuspendNotifiers=1 NVreg_PreserveVideoMemoryAllocations=1 NVreg_TemporaryFilePath=/var/tmp NVreg_RegistryDwords="RMSkipACPIBattCap=1"
+options nvidia_drm modeset=1 fbdev=1
+EOF
+
+# N1X mixed-coherency GLX application profile
+cat > "${MNT}/etc/nvidia/nvidia-application-profiles-rc" <<'EOF'
+{
+    "rules": [
+        {
+            "pattern": {
+                "feature": "dso",
+                "matches": "libGLX.so.0"
+            },
+            "profile": "UseNonATSGpuInMixedCoherencySystems"
+        }
+    ]
+}
+EOF
+
+# 2. Udev rules: keep GB20B PCI power/control=on (prevents runtime PM frame stutter), seat-tag DRM, arm wakeups
+cat > "${MNT}/etc/udev/rules.d/99-slu-n1x-desktop.rules" <<'EOF'
+SUBSYSTEM=="pci", ATTR{vendor}=="0x10de", ATTR{device}=="0x2e03", TEST=="power/control", ATTR{power/control}="on"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", TAG+="seat", TAG+="master-of-seat"
+SUBSYSTEM=="acpi", KERNEL=="PNP0C0D:00", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+SUBSYSTEM=="acpi", KERNEL=="MSHW0040:00", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+SUBSYSTEM=="i2c", KERNEL=="i2c-MSHW0794:00", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+SUBSYSTEM=="i2c", KERNEL=="i2c-MSHW0734:00", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+SUBSYSTEM=="usb", ATTR{idVendor}=="13d3", ATTR{idProduct}=="3609", TEST=="power/wakeup", ATTR{power/wakeup}="enabled"
+EOF
+
+# 3. Elan haptic touchpad (04F3:3358) pressurepad quirk & internal keyboard pairing for libinput
+cat > "${MNT}/etc/libinput/local-overrides.quirks" <<'EOF'
+# Microsoft Surface Laptop Ultra (N1X) input quirks
+
+[Elan Haptic Touchpad (04F3:3358)]
+MatchBus=i2c
+MatchVendor=0x04F3
+MatchProduct=0x3358
+MatchUdevType=touchpad
+AttrInputProp=+INPUT_PROP_PRESSUREPAD
+
+[Microsoft Surface Laptop Ultra Keyboard (045E:0CC7)]
+MatchBus=i2c
+MatchVendor=0x045E
+MatchProduct=0x0CC7
+MatchUdevType=keyboard
+AttrKeyboardIntegration=internal
+EOF
+
+# 4. GDM3 Wayland ordering, break nvidia-persistenced <-> systemd-backlight cycle, and Touchpad UX defaults
+cat > "${MNT}/etc/systemd/system/gdm.service.d/10-slu-after-nvidia.conf" <<'EOF'
+[Unit]
+After=systemd-modules-load.service slu-n1x-audio-init.service
+EOF
+cp -f "${MNT}/etc/systemd/system/gdm.service.d/10-slu-after-nvidia.conf" \
+      "${MNT}/etc/systemd/system/gdm3.service.d/10-slu-after-nvidia.conf"
+
+cat > "${MNT}/etc/systemd/system/nvidia-persistenced.service" <<'EOF'
+[Unit]
+Description=NVIDIA Persistence Daemon
+Wants=syslog.target
+ConditionPathExists=/usr/bin/nvidia-persistenced
+StopWhenUnneeded=true
+
+[Service]
+Type=forking
+ExecStart=/usr/bin/nvidia-persistenced --user nvidia-persistenced --no-persistence-mode --verbose
+ExecStopPost=/bin/rm -rf /var/run/nvidia-persistenced
+EOF
+
+cat > "${MNT}/usr/share/glib-2.0/schemas/99_slu_peripherals.gschema.override" <<'EOF'
+[org.gnome.desktop.peripherals.touchpad]
+tap-to-click=true
+two-finger-scrolling-enabled=true
+natural-scroll=true
+click-method='fingers'
+EOF
+
+if [ -f "${MNT}/etc/gdm3/custom.conf" ]; then
+    sed -i 's/^#WaylandEnable=.*/WaylandEnable=true/' "${MNT}/etc/gdm3/custom.conf" || true
+    sed -i 's/^WaylandEnable=false/WaylandEnable=true/' "${MNT}/etc/gdm3/custom.conf" || true
+fi
+
+# 5. Surface Laptop Ultra (2115) MT8901 SoundWire Link 0 ALSA UCM2 profile & first-boot mixer routing
+cat > "${MNT}/usr/share/alsa/ucm2/MediaTek/mt8901-soundwir/mt8901-soundwir.conf" <<'EOF'
+Syntax 4
+Comment "Surface Laptop Ultra MT8901 SoundWire Audio"
+
+If.virtual {
+	Condition {
+		Type String
+		Empty "${CardNumber}"
+	}
+	True.Define.Card "0"
+	False.Define.Card "${CardId}"
+}
+
+SectionUseCase."HiFi" {
+	File "/MediaTek/mt8901-soundwir/HiFi-slu-rt1320x2-rt721.conf"
+	Comment "Play and capture HiFi quality audio"
+}
+EOF
+
+cat > "${MNT}/usr/share/alsa/ucm2/MediaTek/mt8901-soundwir/HiFi-slu-rt1320x2-rt721.conf" <<'EOF'
+SectionVerb {
+	EnableSequence [
+		cset "name='PDI2 Demux' DP2"
+		cset "name='PDI3 Demux' DP3"
+		cset "name='PDI7 Mux' DP7"
+		cset "name='PDI8 Mux' DP8"
+		cset "name='rt1320-1 RX Channel Select' 'L,L'"
+		cset "name='rt1320-2 RX Channel Select' 'R,R'"
+		cset "name='rt1320-1 FU21 Playback Volume' 78,78"
+		cset "name='rt1320-2 FU21 Playback Volume' 78,78"
+		cset "name='rt721 FU05 Playback Volume' 68,68"
+		cset "name='rt721 FU06 Playback Volume' 87,87"
+	]
+	Value {
+		TQ "HiFi"
+	}
+}
+
+SectionDevice."Speaker" {
+	Comment "Speakers"
+	ConflictingDevice [
+		"Headphones"
+	]
+	EnableSequence [
+		cset "name='O152 I032 Switch' 0"
+		cset "name='O153 I033 Switch' 0"
+		cset "name='O150 I032 Switch' 1"
+		cset "name='O151 I033 Switch' 1"
+		cset "name='PDI2 Demux' DP2"
+		cset "name='Speaker Switch' 1"
+		cset "name='rt1320-1 OT23 L Switch' 1"
+		cset "name='rt1320-1 OT23 R Switch' 1"
+		cset "name='rt1320-2 OT23 L Switch' 1"
+		cset "name='rt1320-2 OT23 R Switch' 1"
+	]
+	DisableSequence [
+		cset "name='rt1320-1 OT23 L Switch' 0"
+		cset "name='rt1320-1 OT23 R Switch' 0"
+		cset "name='rt1320-2 OT23 L Switch' 0"
+		cset "name='rt1320-2 OT23 R Switch' 0"
+		cset "name='Speaker Switch' 0"
+		cset "name='O150 I032 Switch' 0"
+		cset "name='O151 I033 Switch' 0"
+	]
+	Value {
+		PlaybackPriority 100
+		PlaybackPCM "hw:${var:Card},0"
+		PlaybackChannels 2
+		PlaybackSwitch "Speaker Switch"
+	}
+}
+
+SectionDevice."Headphones" {
+	Comment "Headphones"
+	ConflictingDevice [
+		"Speaker"
+	]
+	EnableSequence [
+		cset "name='O150 I032 Switch' 0"
+		cset "name='O151 I033 Switch' 0"
+		cset "name='O152 I032 Switch' 1"
+		cset "name='O153 I033 Switch' 1"
+		cset "name='PDI3 Demux' DP3"
+		cset "name='Headphone Switch' 1"
+	]
+	DisableSequence [
+		cset "name='Headphone Switch' 0"
+		cset "name='O152 I032 Switch' 0"
+		cset "name='O153 I033 Switch' 0"
+	]
+	Value {
+		PlaybackPriority 200
+		PlaybackPCM "hw:${var:Card},0"
+		PlaybackChannels 2
+		PlaybackVolume "rt721 FU05 Playback Volume"
+		PlaybackSwitch "Headphone Switch"
+		JackControl "Headphone Jack"
+	}
+}
+
+SectionDevice."Mic1" {
+	Comment "Internal Microphone"
+	ConflictingDevice [
+		"Mic2"
+	]
+	EnableSequence [
+		cset "name='PDI8 Mux' DP8"
+		cset "name='O018 I170 Switch' 1"
+		cset "name='O019 I171 Switch' 1"
+		cset "name='rt721 ADC 08 L Mux' 'DMIC1 RE'"
+		cset "name='rt721 ADC 08 R Mux' 'DMIC1 FE'"
+		cset "name='rt721 FU15 Boost Volume' 1,1,1,1"
+		cset "name='rt721 FU1E Capture Volume' 45,45,45,45"
+		cset "name='rt721 FU1E Capture Switch' 1,1,1,1"
+	]
+	DisableSequence [
+		cset "name='rt721 FU1E Capture Switch' 0,0,0,0"
+		cset "name='O018 I170 Switch' 0"
+		cset "name='O019 I171 Switch' 0"
+	]
+	Value {
+		CapturePriority 100
+		CapturePCM "hw:${var:Card},7"
+		CaptureChannels 2
+		CaptureMixerElem "rt721 FU1E"
+	}
+}
+
+SectionDevice."Mic2" {
+	Comment "Headset Microphone"
+	ConflictingDevice [
+		"Mic1"
+	]
+	EnableSequence [
+		cset "name='PDI7 Mux' DP7"
+		cset "name='O020 I168 Switch' 1"
+		cset "name='O021 I169 Switch' 1"
+		cset "name='rt721 ADC 09 Mux' MIC2"
+		cset "name='Headset Mic Switch' 1"
+		cset "name='rt721 FU33 Boost Volume' 6,6"
+		cset "name='rt721 FU0F Capture Volume' 39,39"
+		cset "name='rt721 FU0F Capture Switch' 1,1"
+	]
+	DisableSequence [
+		cset "name='rt721 FU0F Capture Switch' 0,0"
+		cset "name='Headset Mic Switch' 0"
+		cset "name='O020 I168 Switch' 0"
+		cset "name='O021 I169 Switch' 0"
+	]
+	Value {
+		CapturePriority 200
+		CapturePCM "hw:${var:Card},8"
+		CaptureChannels 2
+		CaptureMixerElem "rt721 FU0F"
+		JackControl "Headset Mic Jack"
+	}
+}
+EOF
+
+ln -sf ../../MediaTek/mt8901-soundwir/mt8901-soundwir.conf \
+    "${MNT}/usr/share/alsa/ucm2/conf.d/mt8901-soundwir/mt8901-soundwir.conf"
+ln -sf ../MediaTek/mt8901-soundwir/mt8901-soundwir.conf \
+    "${MNT}/usr/share/alsa/ucm2/conf.virt.d/mt8901-soundwir.conf"
+if [ -f "${MNT}/usr/share/alsa/ucm2/conf.d/HDA-Intel/HDA-Intel.conf" ]; then
+    ln -sf ../HDA-Intel/HDA-Intel.conf \
+        "${MNT}/usr/share/alsa/ucm2/conf.d/hda-acpi/hda-acpi.conf"
+fi
+
+cat > "${MNT}/usr/local/sbin/slu-n1x-audio-init.sh" <<'EOF'
+#!/usr/bin/env bash
+for _ in $(seq 1 15); do
+    if grep -q "mt8901" /proc/asound/cards 2>/dev/null; then
+        break
+    fi
+    sleep 1
+done
+CARD="$(awk '/mt8901/{print $1; exit}' /proc/asound/cards 2>/dev/null || true)"
+if [ -n "${CARD}" ] && [ ! -f /var/lib/slu-n1x-audio-initialized ]; then
+    amixer -c "${CARD}" -q cset "name='O150 I032 Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='O151 I033 Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='PDI2 Demux'" DP2 || true
+    amixer -c "${CARD}" -q cset "name='PDI3 Demux'" DP3 || true
+    amixer -c "${CARD}" -q cset "name='PDI7 Mux'" DP7 || true
+    amixer -c "${CARD}" -q cset "name='PDI8 Mux'" DP8 || true
+    amixer -c "${CARD}" -q cset "name='O018 I170 Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='O019 I171 Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='Speaker Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-1 OT23 L Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-1 OT23 R Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-2 OT23 L Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-2 OT23 R Switch'" 1 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-1 RX Channel Select'" 'L,L' || true
+    amixer -c "${CARD}" -q cset "name='rt1320-2 RX Channel Select'" 'R,R' || true
+    amixer -c "${CARD}" -q cset "name='rt1320-1 FU21 Playback Volume'" 78,78 || true
+    amixer -c "${CARD}" -q cset "name='rt1320-2 FU21 Playback Volume'" 78,78 || true
+    amixer -c "${CARD}" -q cset "name='rt721 FU05 Playback Volume'" 68,68 || true
+    amixer -c "${CARD}" -q cset "name='rt721 FU15 Boost Volume'" 1,1,1,1 || true
+    amixer -c "${CARD}" -q cset "name='rt721 FU1E Capture Volume'" 45,45,45,45 || true
+    amixer -c "${CARD}" -q cset "name='rt721 FU1E Capture Switch'" 1,1,1,1 || true
+    alsactl store "${CARD}" >/dev/null 2>&1 || true
+    touch /var/lib/slu-n1x-audio-initialized
+fi
+exit 0
+EOF
+chmod +x "${MNT}/usr/local/sbin/slu-n1x-audio-init.sh"
+
+cat > "${MNT}/etc/systemd/system/slu-n1x-audio-init.service" <<'EOF'
+[Unit]
+Description=Initialize Surface Laptop Ultra MT8901 SoundWire Mixer Defaults
+After=sound.target systemd-udev-settle.service
+ConditionPathExists=!/var/lib/slu-n1x-audio-initialized
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/slu-n1x-audio-init.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# 6. Sleep, CPPC 20-core full frequency unlock (prevents UI stutter), Wi-Fi S4 hook & Cold-S4 DRM refresh
+cat > "${MNT}/etc/systemd/sleep.conf.d/10-slu-n1x-s2idle.conf" <<'EOF'
+[Sleep]
+MemorySleepMode=s2idle
+EOF
+
+cat > "${MNT}/usr/local/sbin/slu-n1x-power-knobs.sh" <<'EOF'
+#!/usr/bin/env bash
+for policy in /sys/devices/system/cpu/cpufreq/policy*; do
+    [ -d "$policy" ] || continue
+    drv="$(cat "$policy/scaling_driver" 2>/dev/null || true)"
+    [ "$drv" = "cppc_cpufreq" ] || continue
+    minf="$(cat "$policy/cpuinfo_min_freq" 2>/dev/null || true)"
+    maxf="$(cat "$policy/cpuinfo_max_freq" 2>/dev/null || true)"
+    [ -n "$minf" ] && [ -n "$maxf" ] || continue
+    [ -w "$policy/auto_select" ] && echo 0 > "$policy/auto_select" 2>/dev/null || true
+    [ -w "$policy/scaling_max_freq" ] && echo "$maxf" > "$policy/scaling_max_freq" 2>/dev/null || true
+    [ -w "$policy/scaling_min_freq" ] && echo "$minf" > "$policy/scaling_min_freq" 2>/dev/null || true
+    [ -w "$policy/auto_select" ] && echo 1 > "$policy/auto_select" 2>/dev/null || true
+done
+exit 0
+EOF
+chmod +x "${MNT}/usr/local/sbin/slu-n1x-power-knobs.sh"
+
+cat > "${MNT}/etc/systemd/system/slu-n1x-power-knobs.service" <<'EOF'
+[Unit]
+Description=Configure NVIDIA N1X CPPC Full Frequency Range & Autonomous Selection
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/slu-n1x-power-knobs.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "${MNT}/lib/systemd/system-sleep/10-slu-n1x-sleep" <<'EOF'
+#!/bin/sh
+case "$1/$2" in
+    pre/hibernate|pre/hybrid-sleep)
+        for dev in /sys/class/net/wl*; do
+            [ -e "$dev" ] || continue
+            iface="$(basename "$dev")"
+            if ip link show "$iface" 2>/dev/null | grep -q "state UP\|<.*UP.*>"; then
+                echo "$iface" > "/run/slu-wifi-was-up-${iface}"
+                ip link set "$iface" down 2>/dev/null || true
+            fi
+        done
+        ;;
+    post/hibernate|post/hybrid-sleep)
+        for f in /run/slu-wifi-was-up-*; do
+            [ -f "$f" ] || continue
+            iface="$(cat "$f" 2>/dev/null)"
+            rm -f "$f"
+            [ -n "$iface" ] && ip link set "$iface" up 2>/dev/null || true
+        done
+        /usr/local/sbin/slu-n1x-power-knobs.sh >/dev/null 2>&1 || true
+        if [ "$2" = "hibernate" ]; then
+            udevadm trigger --subsystem-match=drm --action=change >/dev/null 2>&1 || true
+        fi
+        ;;
+    post/*)
+        /usr/local/sbin/slu-n1x-power-knobs.sh >/dev/null 2>&1 || true
+        ;;
+esac
+exit 0
+EOF
+chmod 0755 "${MNT}/lib/systemd/system-sleep/10-slu-n1x-sleep"
+
+# 7. First-boot online ext4 expansion + adaptive S4 hibernate /swapfile setup
+cat > "${MNT}/usr/local/sbin/slu-n1x-firstboot-storage.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DEV="$(findmnt -n -o SOURCE /)"
+ROOT_UUID="$(findmnt -n -o UUID /)"
+
+if [ -b "${ROOT_DEV}" ] && [ ! -f /var/lib/slu-n1x-resized ]; then
+    resize2fs "${ROOT_DEV}" || true
+    touch /var/lib/slu-n1x-resized
+fi
+
+AVAIL_MIB="$(df -BM --output=avail / | tail -n1 | tr -dc '0-9')"
+SWAP_MIB=0
+if [ "${AVAIL_MIB:-0}" -ge 24576 ]; then
+    SWAP_MIB=16384
+elif [ "${AVAIL_MIB:-0}" -ge 10240 ]; then
+    SWAP_MIB=4096
+fi
+
+if [ ! -f /swapfile ] && [ "${SWAP_MIB}" -gt 0 ]; then
+    dd if=/dev/zero of=/swapfile bs=1M count="${SWAP_MIB}" status=none
+    chmod 0600 /swapfile
+    mkswap /swapfile >/dev/null
+fi
+
+if [ -f /swapfile ]; then
+    if ! grep -q '^/swapfile ' /etc/fstab; then
+        echo "/swapfile none swap sw 0 0" >> /etc/fstab
+    fi
+    swapon /swapfile 2>/dev/null || true
+
+    SWAP_OFFSET="$(filefrag -v /swapfile 2>/dev/null | awk '$1=="0:" {gsub(/\.\./,"",$4); print $4; exit}')"
+    MAJ_MIN="$(lsblk -no MAJ:MIN "${ROOT_DEV}" 2>/dev/null | head -n1 | tr -d ' ')"
+
+    if [ -n "${MAJ_MIN}" ] && [ -w /sys/power/resume ]; then
+        echo "${MAJ_MIN}" > /sys/power/resume 2>/dev/null || true
+    fi
+    if [ -n "${SWAP_OFFSET}" ] && [ -w /sys/power/resume_offset ]; then
+        echo "${SWAP_OFFSET}" > /sys/power/resume_offset 2>/dev/null || true
+    fi
+
+    if [ -n "${ROOT_UUID}" ] && [ -n "${SWAP_OFFSET}" ] && [ -f /boot/efi/EFI/slu-n1x/grub.cfg ]; then
+        python3 - "${ROOT_UUID}" "${SWAP_OFFSET}" <<'PYEOF'
+import re, sys
+from pathlib import Path
+
+uuid, offset = sys.argv[1], sys.argv[2]
+p = Path("/boot/efi/EFI/slu-n1x/grub.cfg")
+txt = p.read_text()
+new_lines = []
+for line in txt.splitlines():
+    if line.lstrip().startswith("linux "):
+        line = re.sub(r"\s+resume=\S+", "", line)
+        line = re.sub(r"\s+resume_offset=\S+", "", line)
+        line = f"{line} resume=UUID={uuid} resume_offset={offset}"
+    new_lines.append(line)
+p.write_text("\n".join(new_lines) + "\n")
+PYEOF
+        sync
+    fi
+fi
+
+touch /var/lib/slu-n1x-storage-ready
+EOF
+chmod +x "${MNT}/usr/local/sbin/slu-n1x-firstboot-storage.sh"
+
+cat > "${MNT}/etc/systemd/system/slu-n1x-firstboot-storage.service" <<'EOF'
+[Unit]
+Description=Expand Surface Laptop Ultra ext4 rootfs and configure S4 hibernation swapfile
+After=local-fs.target boot-efi.mount
+ConditionPathExists=!/var/lib/slu-n1x-storage-ready
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/slu-n1x-firstboot-storage.sh
+RemainAfterExit=yes
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+# 8. Initramfs resume_offset helper (for cold-boot systemctl hibernate restore)
+cat > "${MNT}/etc/initramfs-tools/scripts/local-premount/00-slu-resume-offset" <<'EOF'
+#!/bin/sh
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case ${1:-} in
+prereqs) prereqs; exit 0 ;;
+esac
+if [ -w /sys/power/resume_offset ]; then
+    for x in $(cat /proc/cmdline); do
+        case "$x" in
+        resume_offset=*)
+            echo "${x#resume_offset=}" > /sys/power/resume_offset 2>/dev/null || true
+            ;;
+        esac
+    done
+fi
+exit 0
+EOF
+chmod +x "${MNT}/etc/initramfs-tools/scripts/local-premount/00-slu-resume-offset"
+
+chroot "${MNT}" /usr/bin/env DEBIAN_FRONTEND=noninteractive KREL="${KREL}" bash -euxo pipefail <<'CHROOT_EOF'
+glib-compile-schemas --strict /usr/share/glib-2.0/schemas
+sed -i 's/^COMPRESS=.*/COMPRESS=gzip/' /etc/initramfs-tools/initramfs.conf || true
+systemctl set-default graphical.target
+systemctl enable \
+    NetworkManager.service \
+    bluetooth.service \
+    power-profiles-daemon.service \
+    upower.service \
+    ssh.service \
+    gdm3.service \
+    slu-n1x-firstboot-storage.service \
+    slu-n1x-audio-init.service \
+    slu-n1x-power-knobs.service || true
 depmod -a "${KREL}"
 /usr/sbin/update-initramfs -c -k "${KREL}"
 rm -f /boot/initrd.img-*WSL2* || true
-apt-get clean
-rm -rf /var/lib/apt/lists/*
 CHROOT_EOF
 
 echo "=== [8/9] Generating standalone ARM64 GRUB EFI (preserving memdisk prefix) & grub.cfg ==="
@@ -840,7 +1320,8 @@ cp -f "${MNT}/boot/initrd.img-${KREL}" "${STAGE}/initrd.img"
 
 # Important:
 #   1. Do NOT pass `quiet splash` (Plymouth holds simpledrm in initramfs and clashes with nvidia_drm handover).
-#   2. Use `exit` for Windows Boot Manager (Surface ARM64 UEFI rejects GRUB `chainloader` on bootmgfw.efi).
+#   2. Use `loglevel=4` on the desktop entry (avoids synchronous 3270x2180 fbcon printk latency spikes).
+#   3. Use `exit` for Windows Boot Manager (Surface ARM64 UEFI falls through cleanly to {bootmgr}).
 cat > "${STAGE}/grub.cfg" <<EOF
 set timeout=5
 set default=0
@@ -852,10 +1333,10 @@ insmod efi_gop
 insmod chain
 terminal_output console
 
-menuentry "Ubuntu 26.04 (Linux ${KREL})" {
+menuentry "Ubuntu 26.04 Desktop (Linux ${KREL})" {
     search --no-floppy --file --set=esp /EFI/slu-n1x/vmlinuz
-    echo "Loading Ubuntu 26.04 (Linux ${KREL})..."
-    linux (\$esp)/EFI/slu-n1x/vmlinuz root=UUID=${ROOT_UUID} rw rootwait console=tty0 fbcon=font:TER16x32 mem_sleep_default=s2idle printk.always_kmsg_dump=1 pstore.compress=none loglevel=7
+    echo "Loading Ubuntu 26.04 Desktop (Linux ${KREL})..."
+    linux (\$esp)/EFI/slu-n1x/vmlinuz root=UUID=${ROOT_UUID} rw rootwait console=tty0 fbcon=font:TER16x32 mem_sleep_default=s2idle loglevel=4
     echo "Loading initial ramdisk..."
     initrd (\$esp)/EFI/slu-n1x/initrd.img
 }
@@ -863,13 +1344,17 @@ menuentry "Ubuntu 26.04 (Linux ${KREL})" {
 menuentry "Ubuntu 26.04 (Linux ${KREL} - Safe / No NVIDIA)" {
     search --no-floppy --file --set=esp /EFI/slu-n1x/vmlinuz
     echo "Loading Ubuntu 26.04 (Safe / No NVIDIA)..."
-    linux (\$esp)/EFI/slu-n1x/vmlinuz root=UUID=${ROOT_UUID} rw rootwait console=tty0 fbcon=font:TER16x32 mem_sleep_default=s2idle thermal.off=1 module_blacklist=nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm printk.always_kmsg_dump=1 pstore.compress=none loglevel=7
+    linux (\$esp)/EFI/slu-n1x/vmlinuz root=UUID=${ROOT_UUID} rw rootwait console=tty0 fbcon=font:TER16x32 mem_sleep_default=s2idle module_blacklist=nvidia,nvidia_modeset,nvidia_drm,nvidia_uvm printk.always_kmsg_dump=1 pstore.compress=none loglevel=7
     echo "Loading initial ramdisk..."
     initrd (\$esp)/EFI/slu-n1x/initrd.img
 }
 
 menuentry "Windows Boot Manager (Return to Windows)" {
     exit
+}
+
+menuentry "UEFI Firmware Settings" {
+    fwsetup
 }
 EOF
 
@@ -885,6 +1370,7 @@ insmod linux
 insmod chain
 insmod all_video
 insmod efi_gop
+insmod efifwsetup
 search --no-floppy --file --set=esp /EFI/slu-n1x/grub.cfg
 if [ -n "$esp" ]; then
     # Keep prefix=(memdisk)/boot/grub so all embedded arm64-efi/*.mod load from memdisk
@@ -899,6 +1385,7 @@ EOF
 grub-mkstandalone -O arm64-efi -o "${STAGE}/grubaa64.efi" "boot/grub/grub.cfg=/tmp/embed-grub.cfg"
 
 echo "=== [9/9] Unmounting, fsck verifying & staging slu-rootfs.img to Windows ==="
+sync
 for d in dev/pts dev proc sys run; do
     mountpoint -q "${MNT}/${d}" && umount "${MNT}/${d}"
 done
@@ -907,7 +1394,7 @@ losetup -d "${LOOP_DEV}"
 LOOP_DEV=""
 
 e2fsck -f -y "${IMG}" || true
-cp -f "${IMG}" "${WIN_IMG}"
+cp -f --sparse=always "${IMG}" "${WIN_IMG}" 2>/dev/null || cp -f "${IMG}" "${WIN_IMG}"
 
 echo "=== BUILD COMPLETE (ROOT_UUID=${ROOT_UUID}, KREL=${KREL}, USER=${LINUX_USER}) ==="
 ls -lh "${STAGE}" "${WIN_IMG}"

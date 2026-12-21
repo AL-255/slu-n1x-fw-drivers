@@ -1,0 +1,354 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] usb: typec: ucsi: add Surface SAM HID UCSI transport driver (045e:0c97)
+
+Microsoft Surface Laptop Ultra exposes its USB Type-C UCSI PPM over Surface
+SAM HID device 045e:0c97 using 49-byte Feature/Input Report 0x32 rather than
+an ACPI PNP0CA0 device. Add ucsi_surface_hid to wire GET_REPORT, SET_REPORT,
+and asynchronous input report CCI notifications into the Linux UCSI core.
+---
+diff --git a/drivers/usb/typec/ucsi/Kconfig b/drivers/usb/typec/ucsi/Kconfig
+--- a/drivers/usb/typec/ucsi/Kconfig
++++ b/drivers/usb/typec/ucsi/Kconfig
+@@ -104,4 +104,15 @@
+ 	  To compile the driver as a module, choose M here: the module will be
+ 	  called ucsi_huawei_gaokun.
+ 
++config UCSI_SURFACE_HID
++	tristate "UCSI HID Interface Driver for Microsoft Surface SAM"
++	depends on HID
++	help
++	  This driver enables UCSI Type-C port status and role management
++	  on Microsoft Surface systems that expose the UCSI mailbox over a
++	  Surface System Aggregator Module (SAM) HID report interface.
++
++	  To compile the driver as a module, choose M here: the module will be
++	  called ucsi_surface_hid.
++
+ endif
+diff --git a/drivers/usb/typec/ucsi/Makefile b/drivers/usb/typec/ucsi/Makefile
+--- a/drivers/usb/typec/ucsi/Makefile
++++ b/drivers/usb/typec/ucsi/Makefile
+@@ -28,3 +28,4 @@
+ obj-$(CONFIG_CROS_EC_UCSI)		+= cros_ec_ucsi.o
+ obj-$(CONFIG_UCSI_LENOVO_YOGA_C630)	+= ucsi_yoga_c630.o
+ obj-$(CONFIG_UCSI_HUAWEI_GAOKUN)	+= ucsi_huawei_gaokun.o
++obj-$(CONFIG_UCSI_SURFACE_HID)		+= ucsi_surface_hid.o
+diff --git a/drivers/usb/typec/ucsi/ucsi_surface_hid.c b/drivers/usb/typec/ucsi/ucsi_surface_hid.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/usb/typec/ucsi/ucsi_surface_hid.c
+@@ -0,0 +1,314 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * UCSI HID transport driver for Microsoft Surface SAM Type-C PPM
++ *
++ * Exposes the standard 48-byte UCSI v1/v2/v3 mailbox carried inside HID
++ * Report ID 0x32 (1-byte Report ID + 48-byte UCSI data block) on Surface
++ * System Aggregator Module HID client devices (045e:0c97).
++ */
++
++#include <linux/hid.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++
++#include "ucsi.h"
++
++#define USB_VENDOR_ID_MICROSOFT_SAM	0x045e
++#define USB_DEVICE_ID_SURFACE_UCSI_HID	0x0c97
++
++#define UCSI_SURFACE_HID_REPORT_ID	0x32
++#define UCSI_SURFACE_HID_REPORT_LEN	49
++
++/* Byte offsets within the 49-byte HID report (Report ID at byte 0) */
++#define UCSI_SURFACE_OFF_VERSION	1
++#define UCSI_SURFACE_OFF_CCI		5
++#define UCSI_SURFACE_OFF_CONTROL	9
++#define UCSI_SURFACE_OFF_MESSAGE_IN	17
++#define UCSI_SURFACE_OFF_MESSAGE_OUT	33
++#define UCSI_SURFACE_MSG_LEN		16
++
++struct ucsi_surface_hid {
++	struct hid_device *hdev;
++	struct ucsi *ucsi;
++	struct mutex io_lock;
++	u8 *report_buf;
++
++	spinlock_t notify_lock;
++	u32 pending_cci;
++	bool cci_pending;
++	bool active;
++	struct work_struct notify_work;
++};
++
++static int ucsi_surface_hid_get_report(struct ucsi_surface_hid *uhid)
++{
++	int ret;
++
++	uhid->report_buf[0] = UCSI_SURFACE_HID_REPORT_ID;
++	ret = hid_hw_raw_request(uhid->hdev, UCSI_SURFACE_HID_REPORT_ID,
++				 uhid->report_buf, UCSI_SURFACE_HID_REPORT_LEN,
++				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
++	if (ret < 0)
++		return ret;
++	if (ret < UCSI_SURFACE_HID_REPORT_LEN)
++		return -EIO;
++
++	return 0;
++}
++
++static int ucsi_surface_hid_read_version(struct ucsi *ucsi, u16 *version)
++{
++	struct ucsi_surface_hid *uhid = ucsi_get_drvdata(ucsi);
++	int ret;
++
++	mutex_lock(&uhid->io_lock);
++	ret = ucsi_surface_hid_get_report(uhid);
++	if (!ret)
++		*version = get_unaligned_le16(&uhid->report_buf[UCSI_SURFACE_OFF_VERSION]);
++	mutex_unlock(&uhid->io_lock);
++
++	return ret;
++}
++
++static int ucsi_surface_hid_read_cci(struct ucsi *ucsi, u32 *cci)
++{
++	struct ucsi_surface_hid *uhid = ucsi_get_drvdata(ucsi);
++	int ret;
++
++	mutex_lock(&uhid->io_lock);
++	ret = ucsi_surface_hid_get_report(uhid);
++	if (!ret)
++		*cci = get_unaligned_le32(&uhid->report_buf[UCSI_SURFACE_OFF_CCI]);
++	mutex_unlock(&uhid->io_lock);
++
++	return ret;
++}
++
++static int ucsi_surface_hid_read_message_in(struct ucsi *ucsi, void *val,
++					    size_t val_len)
++{
++	struct ucsi_surface_hid *uhid = ucsi_get_drvdata(ucsi);
++	int ret;
++
++	if (val_len > UCSI_SURFACE_MSG_LEN)
++		val_len = UCSI_SURFACE_MSG_LEN;
++
++	mutex_lock(&uhid->io_lock);
++	ret = ucsi_surface_hid_get_report(uhid);
++	if (!ret)
++		memcpy(val, &uhid->report_buf[UCSI_SURFACE_OFF_MESSAGE_IN], val_len);
++	mutex_unlock(&uhid->io_lock);
++
++	return ret;
++}
++
++static int ucsi_surface_hid_async_control(struct ucsi *ucsi, u64 command)
++{
++	struct ucsi_surface_hid *uhid = ucsi_get_drvdata(ucsi);
++	int ret;
++
++	mutex_lock(&uhid->io_lock);
++	memset(uhid->report_buf, 0, UCSI_SURFACE_HID_REPORT_LEN);
++	uhid->report_buf[0] = UCSI_SURFACE_HID_REPORT_ID;
++	put_unaligned_le64(command, &uhid->report_buf[UCSI_SURFACE_OFF_CONTROL]);
++
++	ret = hid_hw_raw_request(uhid->hdev, UCSI_SURFACE_HID_REPORT_ID,
++				 uhid->report_buf, UCSI_SURFACE_HID_REPORT_LEN,
++				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
++	mutex_unlock(&uhid->io_lock);
++
++	return ret < 0 ? ret : 0;
++}
++
++static const struct ucsi_operations ucsi_surface_hid_ops = {
++	.read_version = ucsi_surface_hid_read_version,
++	.read_cci = ucsi_surface_hid_read_cci,
++	.poll_cci = ucsi_surface_hid_read_cci,
++	.read_message_in = ucsi_surface_hid_read_message_in,
++	.sync_control = ucsi_sync_control_common,
++	.async_control = ucsi_surface_hid_async_control,
++};
++
++static void ucsi_surface_hid_notify_work(struct work_struct *work)
++{
++	struct ucsi_surface_hid *uhid =
++		container_of(work, struct ucsi_surface_hid, notify_work);
++	unsigned long flags;
++	u32 cci;
++	bool has_cci;
++
++	for (;;) {
++		spin_lock_irqsave(&uhid->notify_lock, flags);
++		has_cci = uhid->cci_pending && uhid->active;
++		cci = uhid->pending_cci;
++		uhid->cci_pending = false;
++		spin_unlock_irqrestore(&uhid->notify_lock, flags);
++
++		if (!has_cci)
++			break;
++
++		ucsi_notify_common(uhid->ucsi, cci);
++	}
++}
++
++static int ucsi_surface_hid_raw_event(struct hid_device *hdev,
++				      struct hid_report *report,
++				      u8 *data, int size)
++{
++	struct ucsi_surface_hid *uhid = hid_get_drvdata(hdev);
++	unsigned long flags;
++	u32 cci;
++
++	if (!uhid || size < UCSI_SURFACE_OFF_CCI + sizeof(u32))
++		return 0;
++
++	if (data[0] != UCSI_SURFACE_HID_REPORT_ID)
++		return 0;
++
++	cci = get_unaligned_le32(&data[UCSI_SURFACE_OFF_CCI]);
++
++	spin_lock_irqsave(&uhid->notify_lock, flags);
++	if (uhid->active) {
++		uhid->pending_cci = cci;
++		uhid->cci_pending = true;
++		schedule_work(&uhid->notify_work);
++	}
++	spin_unlock_irqrestore(&uhid->notify_lock, flags);
++
++	return 1;
++}
++
++static int ucsi_surface_hid_probe(struct hid_device *hdev,
++				  const struct hid_device_id *id)
++{
++	struct ucsi_surface_hid *uhid;
++	unsigned long flags;
++	int ret;
++
++	uhid = devm_kzalloc(&hdev->dev, sizeof(*uhid), GFP_KERNEL);
++	if (!uhid)
++		return -ENOMEM;
++
++	uhid->report_buf = devm_kzalloc(&hdev->dev, UCSI_SURFACE_HID_REPORT_LEN,
++					GFP_KERNEL);
++	if (!uhid->report_buf)
++		return -ENOMEM;
++
++	uhid->hdev = hdev;
++	mutex_init(&uhid->io_lock);
++	spin_lock_init(&uhid->notify_lock);
++	INIT_WORK(&uhid->notify_work, ucsi_surface_hid_notify_work);
++	hid_set_drvdata(hdev, uhid);
++
++	ret = hid_parse(hdev);
++	if (ret)
++		return dev_err_probe(&hdev->dev, ret, "failed to parse HID descriptor\n");
++
++	ret = hid_hw_start(hdev, HID_CONNECT_HIDRAW);
++	if (ret)
++		return dev_err_probe(&hdev->dev, ret, "failed to start HID hardware\n");
++
++	ret = hid_hw_open(hdev);
++	if (ret) {
++		dev_err_probe(&hdev->dev, ret, "failed to open HID transport\n");
++		goto err_hw_stop;
++	}
++
++	hid_device_io_start(hdev);
++
++	uhid->ucsi = ucsi_create(&hdev->dev, &ucsi_surface_hid_ops);
++	if (IS_ERR(uhid->ucsi)) {
++		ret = PTR_ERR(uhid->ucsi);
++		goto err_io_stop;
++	}
++
++	ucsi_set_drvdata(uhid->ucsi, uhid);
++
++	spin_lock_irqsave(&uhid->notify_lock, flags);
++	uhid->active = true;
++	spin_unlock_irqrestore(&uhid->notify_lock, flags);
++
++	ret = ucsi_register(uhid->ucsi);
++	if (ret) {
++		dev_err_probe(&hdev->dev, ret, "failed to register UCSI interface\n");
++		goto err_ucsi_destroy;
++	}
++
++	return 0;
++
++err_ucsi_destroy:
++	spin_lock_irqsave(&uhid->notify_lock, flags);
++	uhid->active = false;
++	spin_unlock_irqrestore(&uhid->notify_lock, flags);
++	cancel_work_sync(&uhid->notify_work);
++	ucsi_destroy(uhid->ucsi);
++err_io_stop:
++	hid_device_io_stop(hdev);
++	hid_hw_close(hdev);
++err_hw_stop:
++	hid_hw_stop(hdev);
++	return ret;
++}
++
++static void ucsi_surface_hid_remove(struct hid_device *hdev)
++{
++	struct ucsi_surface_hid *uhid = hid_get_drvdata(hdev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&uhid->notify_lock, flags);
++	uhid->active = false;
++	spin_unlock_irqrestore(&uhid->notify_lock, flags);
++
++	cancel_work_sync(&uhid->notify_work);
++	ucsi_unregister(uhid->ucsi);
++	ucsi_destroy(uhid->ucsi);
++
++	hid_device_io_stop(hdev);
++	hid_hw_close(hdev);
++	hid_hw_stop(hdev);
++}
++
++#ifdef CONFIG_PM
++static int ucsi_surface_hid_suspend(struct hid_device *hdev, pm_message_t message)
++{
++	struct ucsi_surface_hid *uhid = hid_get_drvdata(hdev);
++
++	return ucsi_suspend(uhid->ucsi);
++}
++
++static int ucsi_surface_hid_resume(struct hid_device *hdev)
++{
++	struct ucsi_surface_hid *uhid = hid_get_drvdata(hdev);
++
++	return ucsi_resume(uhid->ucsi);
++}
++#endif
++
++static const struct hid_device_id ucsi_surface_hid_table[] = {
++	{ HID_DEVICE(HID_BUS_ANY, HID_GROUP_ANY,
++		     USB_VENDOR_ID_MICROSOFT_SAM, USB_DEVICE_ID_SURFACE_UCSI_HID) },
++	{ }
++};
++MODULE_DEVICE_TABLE(hid, ucsi_surface_hid_table);
++
++static struct hid_driver ucsi_surface_hid_driver = {
++	.name = "ucsi-surface-hid",
++	.id_table = ucsi_surface_hid_table,
++	.probe = ucsi_surface_hid_probe,
++	.remove = ucsi_surface_hid_remove,
++	.raw_event = ucsi_surface_hid_raw_event,
++#ifdef CONFIG_PM
++	.suspend = ucsi_surface_hid_suspend,
++	.resume = ucsi_surface_hid_resume,
++	.reset_resume = ucsi_surface_hid_resume,
++#endif
++};
++module_hid_driver(ucsi_surface_hid_driver);
++
++MODULE_DESCRIPTION("UCSI HID Interface Driver for Microsoft Surface SAM");
++MODULE_LICENSE("GPL");

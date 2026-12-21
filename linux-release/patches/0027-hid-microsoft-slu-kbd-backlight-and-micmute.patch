@@ -1,0 +1,40 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] HID: microsoft / hid-input: add Surface Laptop Ultra keyboard backlight and KEY_MICMUTE
+
+Expose the HID Consumer Keyboard Backlight collection (0x0007) on the Surface
+Laptop Ultra I2C-HID keyboard (MSHW0794:00, 045E:0CC7) as LED class device
+microsoft::kbd_backlight for UPower and GNOME Quick Settings, and map HID
+Generic Desktop Call Mute Toggle (0x00e1) to KEY_MICMUTE.
+---
+
+diff --git a/drivers/hid/hid-input.c b/drivers/hid/hid-input.c
+index edd6bbf..26fe90e 100644
+--- a/drivers/hid/hid-input.c
++++ b/drivers/hid/hid-input.c
+@@ -975,6 +975,10 @@ static void hidinput_configure_usage(struct hid_input *hidinput, struct hid_fiel
+ 			}
+ 			goto unknown;
+ 
++		case HID_GD_CALL_MUTE_TOGGLE:
++			map_key_clear(KEY_MICMUTE);
++			break;
++
+ 		default: goto unknown;
+ 		}
+ 
+diff --git a/include/linux/hid.h b/include/linux/hid.h
+index 45f713f..48e761d 100644
+--- a/include/linux/hid.h
++++ b/include/linux/hid.h
+@@ -226,6 +226,8 @@ struct hid_item {
+ #define HID_GD_RFKILL_BTN	0x000100c6
+ #define HID_GD_RFKILL_LED	0x000100c7
+ #define HID_GD_RFKILL_SWITCH	0x000100c8
++/* Call State Management Control CA usage codes */
++#define HID_GD_CALL_MUTE_TOGGLE	0x000100e1
+ 
+ #define HID_DC_BATTERYSTRENGTH	0x00060020
+ 
+-- 
+2.56.0
+

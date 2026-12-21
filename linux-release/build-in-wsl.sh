@@ -69,7 +69,7 @@ if [ ! -d "${KSRC}/drivers" ]; then
 fi
 
 cd "${KSRC}"
-for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23}-*.patch; do
+for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33}-*.patch; do
     [ -f "$p" ] || continue
     echo "Applying $(basename "$p")..."
     patch -p1 --fuzz=0 --forward --batch --dry-run < "$p" >/dev/null 2>&1 && patch -p1 --fuzz=0 --forward --batch < "$p" || \
@@ -162,6 +162,7 @@ scripts/config \
     --enable PINCTRL_MT8901 \
     --enable MTK_SSPM_CI \
     --enable MTK_POWER_WRAP \
+    --enable MTK_SCP_ACPI \
     --enable BLK_DEV_NVME \
     --enable NVME_CORE \
     --enable USB_XHCI_HCD \
@@ -169,9 +170,13 @@ scripts/config \
     --enable USB_XHCI_MTK \
     --enable USB_XHCI_MTK_V2 \
     --enable USB4 \
+    --module USB4_PLATFORM_NHI \
     --enable TYPEC \
     --enable TYPEC_UCSI \
     --enable UCSI_ACPI \
+    --module UCSI_SURFACE_HID \
+    --module SPI_HID \
+    --module SPI_HID_ACPI \
     --enable HID_GENERIC \
     --enable HID_HAPTIC \
     --enable I2C_HID \
@@ -246,6 +251,7 @@ rm -rf "${NVSRC}"
 cp -a /usr/src/nvidia-620.73.04 "${NVSRC}"
 rm -f "${NVSRC}/nvidia/nv-kernel.o"
 patch -d "${NVSRC}" -p1 --fuzz=0 --forward --batch < "${REPO}/linux-release/patches/0017-nvidia-620-gb20b-suspend-and-shutdown.patch"
+patch -d "${NVSRC}" -p1 --fuzz=0 --forward --batch < "${REPO}/linux-release/patches/0030-nvidia-620-drm-usbc-dp-hotplug-and-oled-backlight.patch"
 # Disable unused CXL conftest when CONFIG_CXL_BUS is not enabled
 python3 - <<'PYEOF'
 from pathlib import Path
@@ -338,6 +344,8 @@ surface_charger
 surface_fan
 surface_temp
 surface_platform_profile
+ucsi_surface_hid
+thunderbolt_platform
 EOF
 
 cat > "${MNT}/etc/modprobe.d/slu-n1x-nvidia-stage.conf" <<'EOF'

@@ -1,0 +1,51 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] ASoC / soundwire: sync rt1320 regcache on attach and set MT8901 ACPI subsystem ID
+
+Ensure mixer writes cached before SoundWire peripheral attach are flushed to
+hardware when rt1320 attaches on Link 1/2, and populate the ASoC card
+subsystem ID from the SoundWire controller's ACPI _SUB object on MT8901.
+---
+diff --git a/sound/soc/codecs/rt1320-sdw.c b/sound/soc/codecs/rt1320-sdw.c
+--- a/sound/soc/codecs/rt1320-sdw.c
++++ b/sound/soc/codecs/rt1320-sdw.c
+@@ -2420,6 +2420,8 @@
+ {
+ 	struct rt1320_sdw_priv *rt1320 = dev_get_drvdata(dev);
+ 	unsigned int amp_func_status, val, tmp;
++	bool reload_dspfw = false;
++	int ret;
+ 
+ 	if (rt1320->hw_init)
+ 		return 0;
+@@ -2491,7 +2493,7 @@
+ 
+ 		/* reload DSP FW */
+ 		if (rt1320->fw_load_done)
+-			schedule_work(&rt1320->load_dspfw_work);
++			reload_dspfw = true;
+ 	}
+ 	if (!rt1320->first_hw_init && rt1320->version_id == RT1320_VA && rt1320->dev_id == RT1320_DEV_ID) {
+ 		regmap_write(rt1320->regmap, SDW_SDCA_CTL(FUNC_NUM_AMP, RT1320_SDCA_ENT_PDE23,
+@@ -2522,10 +2524,22 @@
+ 		regcache_mark_dirty(rt1320->mbq_regmap);
+ 	}
+ 
++	/* Flush early pre-attach writes and dirty state after bus reset. */
++	ret = regcache_sync(rt1320->regmap);
++	if (ret)
++		dev_warn(dev, "%s: failed to sync regmap cache: %d\n", __func__, ret);
++
++	ret = regcache_sync(rt1320->mbq_regmap);
++	if (ret)
++		dev_warn(dev, "%s: failed to sync mbq regmap cache: %d\n", __func__, ret);
++
+ 	/* Mark Slave initialization complete */
+ 	rt1320->first_hw_init = true;
+ 	rt1320->hw_init = true;
+ 
++	if (reload_dspfw)
++		schedule_work(&rt1320->load_dspfw_work);
++
+ 	pm_runtime_put_autosuspend(&slave->dev);
+ 
+ 	dev_dbg(&slave->dev, "%s hw_init complete\n", __func__);

@@ -163,3 +163,25 @@ This document records:
 | **Surface SAM EC** | Working | `BAT1` (`50%`, `charge_control_end_threshold=80`), `ADP1`, `surface_fan`, 11× `surface_thermal`, `power-profiles-daemon` (`low-power`/`balanced`/`balanced-performance`/`performance`), Lid Switch, Power Button |
 | **CPUFreq / Sleep / Hibernation** | Ready | `cppc_cpufreq` (`schedutil`, all 20 cores), `s2idle` default, `/swapfile` `16 GiB` with matching `resume_offset=2658304` in `grub.cfg`, `10-slu-n1x-sleep` hook, `/dev/tpm0` |
 | **Storage / Card Reader / USB 3** | Working | SK hynix NVMe, Realtek `RTS525A` (`rtsx_pci_sdmmc`), 4× `NVDA8000` xHCI controllers |
+
+---
+
+## 5. Incremental Follow-Up Fixes Deployed (In-Place Update to Partition 4 & ESP)
+
+All remaining actionable kernel and driver items from Sections 2 and 3 have been implemented in [`linux-release/patches/`](../linux-release/patches/), synced into [`linux-release/build-desktop-in-wsl.sh`](../linux-release/build-desktop-in-wsl.sh) and [`linux-release/build-in-wsl.sh`](../linux-release/build-in-wsl.sh), and deployed **incrementally in-place** to Disk 0 Partition 4 (`e2fsck -fn` clean, preserving all user customizations and `/swapfile` `resume_offset=2658304`) and ESP (`\EFI\slu-n1x\vmlinuz` + `initrd.img`, preserving `grub.cfg`):
+
+1. **USB4 Host Routers (`NVDA8100:00..02` / `ACPI0015`) — [`0031-thunderbolt-acpi-platform-nhi-n1x.patch`](../linux-release/patches/0031-thunderbolt-acpi-platform-nhi-n1x.patch)**:
+   - Decoupled the `7.0.14` Thunderbolt/USB4 NHI core from PCI-only device/PM assumptions and added `thunderbolt_platform.ko` (`CONFIG_USB4_PLATFORM_NHI=m`) matching `ACPI` `NVDA8100`.
+   - Updated `mtk_pwrap` (`power_wrap.c`) to retain SSPM USB4 resources by default on N1X laptops (`NVDA0200` present) and expose `mtk_pwrap_usb4_released()`.
+   - Reports SMMU DMA protection across external-facing tunneled PCIe Root Ports (`10de:22cf`), holds tunneled Root Ports in `D0` while a PCIe tunnel is active so `pciehp` detects hotplugged PCIe endpoints, and preserves active DP/USB3/PCIe tunnels across `s2idle` when `QUIRK_NO_SYSTEM_SLEEP` keeps the routers powered.
+2. **Surface SAM HID Type-C UCSI (`0019:045E:0C97`) — [`0032-usb-typec-ucsi-surface-hid.patch`](../linux-release/patches/0032-usb-typec-ucsi-surface-hid.patch)**:
+   - Added `ucsi_surface_hid.ko` (`CONFIG_UCSI_SURFACE_HID=m`) binding Surface SAM HID device `045e:0c97` and wiring its 49-byte Feature/Input Report `0x32` (`VERSION`, `CCI`, `CONTROL`, `MESSAGE_IN`, `MESSAGE_OUT`) and asynchronous input-report CCI notifications into the Linux UCSI core (`/sys/class/typec/`).
+3. **MediaTek `SCP0` (`NVDA8200`) & `SENH` (`MSFW1111`) SPI-HID Sensor Hub — [`0033-soc-mediatek-scp-acpi-nvda8200.patch`](../linux-release/patches/0033-soc-mediatek-scp-acpi-nvda8200.patch) & updated [`0028-hid-spi-hid-acpi-sensor-hub.patch`](../linux-release/patches/0028-hid-spi-hid-acpi-sensor-hub.patch)**:
+   - Diagnosed why `spi-MSFW1111:00` saw `0` IRQs and `0` SPI transfers:
+     1. `spi_hid_acpi_deassert_reset()` previously called `device_reset(&conf->adev->dev)`, where `adev->dev.fwnode` is `NULL` on `struct acpi_device`, causing `__device_reset()` to return `-EINVAL` without ever evaluating `\_SB_.SENH._RST` (`SETI = One` at `0x1AB20008`). Fixed `spi_hid_acpi_deassert_reset()` to evaluate `_RST` directly via `acpi_evaluate_object(acpi_device_handle(conf->adev), "_RST", ...)` and unmasked edge-triggered virtual EINT `190` (`enable_irq`) **before** deasserting reset on both initial probe and resume.
+     2. Added `mtk-scp-acpi` (`CONFIG_MTK_SCP_ACPI=y`, registered at `subsys_initcall` ahead of `spi_hid_acpi`) to bind `NVDA8200` using non-exclusive `devm_ioremap()` (avoiding conflicts with `SENH._RST`'s `SystemMemory` `OperationRegion` at `0x1AB20008`), drain/acknowledge outbound `MBOX0`/`MBOX1` interrupts (`+0x104` → `+0x10c`), perform the `SCP0` IPC wake/sleep-release handshake (`BIT(8)` / `BIT(12)` at `0x1AB20008`), and forward any factory sensor calibration variables stored in EFI NVRAM (`SCPCaliResult` + `NvSCPVar_0..9`).
+4. **Native Haptic Pressurepad Support (`04F3:3358`)**:
+   - Enabled `CONFIG_HID_HAPTIC=y` in the deployed `7.0.14-slu-n1x` kernel alongside `/etc/libinput/local-overrides.quirks`, enabling kernel-level `INPUT_PROP_PRESSUREPAD` and HID Simple Haptic Controller support.
+5. **ACPI Thermal Power-Telemetry Filtering (`PSYS` / `PSOC`) & Initial Mic Gain**:
+   - Updated [`0025-acpi-thermal-skip-slu-power-telemetry.patch`](../linux-release/patches/0025-acpi-thermal-skip-slu-power-telemetry.patch) to include `Microsoft Corporation` / `Microsoft Surface Laptop Ultra` in `acpi_thermal_power_telemetry_dmi[]` so `PSYS` and `PSOC` power-telemetry registers are no longer exposed as bogus `339–860 °C` thermal zones while preserving all 8 real SoC temperature zones and 11 `surface_thermal` sensors.
+   - Tuned the UCM template initial `rt721 FU1E Capture Volume` to `45/63` (`~68%`), complementing [`0004-nvme-pci-surface-laptop-ultra-simple-suspend.patch`](../linux-release/patches/0004-nvme-pci-surface-laptop-ultra-simple-suspend.patch) (`NVME_QUIRK_SIMPLE_SUSPEND`).

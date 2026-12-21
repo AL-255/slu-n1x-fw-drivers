@@ -1,0 +1,1496 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] thunderbolt: add ACPI platform NHI driver for NVIDIA N1X USB4 host routers
+
+Support memory-mapped ACPI0015 / NVDA8100 USB4 host interfaces on NVIDIA N1X
+laptops, decouple the NHI core from PCI-only assumptions, retain SSPM USB4
+resources by default on N1X laptops, report SMMU DMA protection on external
+tunneled PCIe Root Ports, keep tunneled Root Ports in D0 while PCIe tunnels
+are active, and preserve active tunnels across s2idle when routers remain
+powered.
+---
+diff --git a/include/linux/soc/mediatek/mtk-pwrap.h b/include/linux/soc/mediatek/mtk-pwrap.h
+--- a/include/linux/soc/mediatek/mtk-pwrap.h
++++ b/include/linux/soc/mediatek/mtk-pwrap.h
+@@ -78,6 +78,7 @@
+ void *mtk_pwrap_dev_probe(const char *acpi_path);
+ bool mtk_pwrap_dev_control_available(const char *acpi_path);
+ bool mtk_pwrap_dev_supports_state_control(void *dev_ctrl);
++bool mtk_pwrap_usb4_released(void);
+ #else
+ static inline int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq)
+ {
+@@ -128,6 +129,11 @@
+ {
+ 	return false;
+ }
++
++static inline bool mtk_pwrap_usb4_released(void)
++{
++	return false;
++}
+ 
+ #endif /* CONFIG_MTK_POWER_WRAP */
+ 
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -127,15 +127,30 @@
+ static unsigned int pwrap_usb4_nearly;
+ static bool pwrap_usb4_tracking;
+ static bool pwrap_usb4_done;
++static bool pwrap_usb4_armed;
+ 
+ /*
+  * The release suits systems that leave USB4 unused. A system running a USB4
+- * connection manager needs the host routers kept, so it can turn this off.
++ * connection manager needs the host routers kept: the N1x laptops, where
++ * thunderbolt_platform drives them, keep them unless told otherwise.
+  */
+ static bool usb4_release = true;
+-module_param(usb4_release, bool, 0444);
++static bool usb4_release_set;
++
++static int usb4_release_param_set(const char *val,
++				  const struct kernel_param *kp)
++{
++	usb4_release_set = true;
++	return param_set_bool(val, kp);
++}
++
++static const struct kernel_param_ops usb4_release_ops = {
++	.set = usb4_release_param_set,
++	.get = param_get_bool,
++};
++module_param_cb(usb4_release, &usb4_release_ops, &usb4_release, 0444);
+ MODULE_PARM_DESC(usb4_release,
+-		 "Release the USB4 resources left powered by the bootloader once xHCI has bound (default: true)");
++		 "Release the USB4 resources left powered by the bootloader once xHCI has bound (default: false on N1x laptops, true elsewhere)");
+ static struct notifier_block pwrap_usb4_nb;
+ 
+ /* Controllers found unbound by the collection pass, before commit. */
+@@ -738,6 +753,27 @@
+  * the USB4 hook note above). Best-effort: a release failure is logged but not
+  * escalated, and the hook is not re-armed.
+  */
++/**
++ * mtk_pwrap_usb4_released() - Whether the USB4 resources are released this boot
++ *
++ * Once the resources are released, the SSPM no longer answers device requests
++ * for the USB4 host routers and stops responding altogether, so a USB4 host
++ * router driver must not send any.
++ *
++ * Return: %true if the release has been armed or issued.
++ */
++bool mtk_pwrap_usb4_released(void)
++{
++	bool armed;
++
++	mutex_lock(&pwrap_usb4_lock);
++	armed = pwrap_usb4_armed;
++	mutex_unlock(&pwrap_usb4_lock);
++
++	return armed;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_usb4_released);
++
+ static void pwrap_release_usb4_resources(struct device *dev)
+ {
+ 	int ret;
+@@ -866,6 +902,15 @@
+ 	unsigned int i;
+ 	int ret;
+ 
++	/*
++	 * The N1x laptops' I2C controllers (NVDA0200) set them apart from the
++	 * GB10 desktops, which report the same platform id.
++	 */
++	if (!usb4_release_set &&
++	    IS_ENABLED(CONFIG_USB4_PLATFORM_NHI) &&
++	    acpi_dev_present("NVDA0200", NULL, -1))
++		usb4_release = false;
++
+ 	if (!usb4_release) {
+ 		dev_info(dev, "USB4: release disabled, keeping usb4 resources\n");
+ 		return;
+@@ -888,6 +933,8 @@
+ 	pwrap_usb4_dev = dev;
+ 	pwrap_usb4_nb.notifier_call = pwrap_usb4_bus_notify;
+ 	ret = bus_register_notifier(&platform_bus_type, &pwrap_usb4_nb);
++	if (!ret)
++		pwrap_usb4_armed = true;
+ 	mutex_unlock(&pwrap_usb4_lock);
+ 	if (ret) {
+ 		dev_err(dev, "USB4: cannot register bus notifier (%d), release not armed\n",
+diff --git a/include/linux/thunderbolt.h b/include/linux/thunderbolt.h
+--- a/include/linux/thunderbolt.h
++++ b/include/linux/thunderbolt.h
+@@ -485,7 +485,8 @@
+  * struct tb_nhi - thunderbolt native host interface
+  * @lock: Must be held during ring creation/destruction. Is acquired by
+  *	  interrupt_work when dispatching interrupts to individual rings.
+- * @pdev: Pointer to the PCI device
++ * @dev: Pointer to the struct device
++ * @pdev: Pointer to the PCI device (NULL for non-PCI NHIs)
+  * @ops: NHI specific optional ops
+  * @iobase: MMIO space of the NHI
+  * @tx_rings: All Tx rings available on this host controller
+@@ -501,6 +502,7 @@
+  */
+ struct tb_nhi {
+ 	spinlock_t lock;
++	struct device *dev;
+ 	struct pci_dev *pdev;
+ 	const struct tb_nhi_ops *ops;
+ 	void __iomem *iobase;
+@@ -686,7 +688,7 @@
+  */
+ static inline struct device *tb_ring_dma_device(struct tb_ring *ring)
+ {
+-	return &ring->nhi->pdev->dev;
++	return ring->nhi->dev;
+ }
+ 
+ bool usb4_usb3_port_match(struct device *usb4_port_dev,
+diff --git a/drivers/thunderbolt/acpi.c b/drivers/thunderbolt/acpi.c
+--- a/drivers/thunderbolt/acpi.c
++++ b/drivers/thunderbolt/acpi.c
+@@ -28,7 +28,7 @@
+ 		return AE_OK;
+ 
+ 	/* It needs to reference this NHI */
+-	if (dev_fwnode(&nhi->pdev->dev) != fwnode)
++	if (dev_fwnode(nhi->dev) != fwnode)
+ 		goto out_put;
+ 
+ 	/*
+@@ -57,16 +57,16 @@
+ 		 */
+ 		pm_runtime_get_sync(&pdev->dev);
+ 
+-		link = device_link_add(&pdev->dev, &nhi->pdev->dev,
++		link = device_link_add(&pdev->dev, nhi->dev,
+ 				       DL_FLAG_AUTOREMOVE_SUPPLIER |
+ 				       DL_FLAG_RPM_ACTIVE |
+ 				       DL_FLAG_PM_RUNTIME);
+ 		if (link) {
+-			dev_dbg(&nhi->pdev->dev, "created link from %s\n",
++			dev_dbg(nhi->dev, "created link from %s\n",
+ 				dev_name(&pdev->dev));
+ 			*(bool *)ret = true;
+ 		} else {
+-			dev_warn(&nhi->pdev->dev, "device link creation from %s failed\n",
++			dev_warn(nhi->dev, "device link creation from %s failed\n",
+ 				 dev_name(&pdev->dev));
+ 		}
+ 
+@@ -93,7 +93,7 @@
+ 	acpi_status status;
+ 	bool ret = false;
+ 
+-	if (!has_acpi_companion(&nhi->pdev->dev))
++	if (!has_acpi_companion(nhi->dev))
+ 		return false;
+ 
+ 	/*
+@@ -103,7 +103,7 @@
+ 	status = acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, 32,
+ 				     tb_acpi_add_link, NULL, nhi, (void **)&ret);
+ 	if (ACPI_FAILURE(status)) {
+-		dev_warn(&nhi->pdev->dev, "failed to enumerate tunneled ports\n");
++		dev_warn(nhi->dev, "failed to enumerate tunneled ports\n");
+ 		return false;
+ 	}
+ 
+@@ -305,7 +305,7 @@
+ 		struct tb_nhi *nhi = sw->tb->nhi;
+ 		struct acpi_device *parent_adev;
+ 
+-		parent_adev = ACPI_COMPANION(&nhi->pdev->dev);
++		parent_adev = ACPI_COMPANION(nhi->dev);
+ 		if (parent_adev)
+ 			adev = acpi_find_child_device(parent_adev, 0, false);
+ 	}
+diff --git a/drivers/thunderbolt/ctl.c b/drivers/thunderbolt/ctl.c
+--- a/drivers/thunderbolt/ctl.c
++++ b/drivers/thunderbolt/ctl.c
+@@ -56,22 +56,22 @@
+ 
+ 
+ #define tb_ctl_WARN(ctl, format, arg...) \
+-	dev_WARN(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_WARN((ctl)->nhi->dev, format, ## arg)
+ 
+ #define tb_ctl_err(ctl, format, arg...) \
+-	dev_err(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_err((ctl)->nhi->dev, format, ## arg)
+ 
+ #define tb_ctl_warn(ctl, format, arg...) \
+-	dev_warn(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_warn((ctl)->nhi->dev, format, ## arg)
+ 
+ #define tb_ctl_info(ctl, format, arg...) \
+-	dev_info(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_info((ctl)->nhi->dev, format, ## arg)
+ 
+ #define tb_ctl_dbg(ctl, format, arg...) \
+-	dev_dbg(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_dbg((ctl)->nhi->dev, format, ## arg)
+ 
+ #define tb_ctl_dbg_once(ctl, format, arg...) \
+-	dev_dbg_once(&(ctl)->nhi->pdev->dev, format, ## arg)
++	dev_dbg_once((ctl)->nhi->dev, format, ## arg)
+ 
+ /* Serializes access to request kref_get/put */
+ static DEFINE_MUTEX(tb_cfg_request_lock);
+@@ -665,7 +665,7 @@
+ 
+ 	mutex_init(&ctl->request_queue_lock);
+ 	INIT_LIST_HEAD(&ctl->request_queue);
+-	ctl->frame_pool = dma_pool_create("thunderbolt_ctl", &nhi->pdev->dev,
++	ctl->frame_pool = dma_pool_create("thunderbolt_ctl", nhi->dev,
+ 					 TB_FRAME_SIZE, 4, 0);
+ 	if (!ctl->frame_pool)
+ 		goto err;
+diff --git a/drivers/thunderbolt/domain.c b/drivers/thunderbolt/domain.c
+--- a/drivers/thunderbolt/domain.c
++++ b/drivers/thunderbolt/domain.c
+@@ -402,7 +402,7 @@
+ 	if (!tb->ctl)
+ 		goto err_destroy_wq;
+ 
+-	tb->dev.parent = &nhi->pdev->dev;
++	tb->dev.parent = nhi->dev;
+ 	tb->dev.bus = &tb_bus_type;
+ 	tb->dev.type = &tb_domain_type;
+ 	tb->dev.groups = domain_attr_groups;
+diff --git a/drivers/thunderbolt/eeprom.c b/drivers/thunderbolt/eeprom.c
+--- a/drivers/thunderbolt/eeprom.c
++++ b/drivers/thunderbolt/eeprom.c
+@@ -472,7 +472,7 @@
+  */
+ static int tb_drom_copy_efi(struct tb_switch *sw, u16 *size)
+ {
+-	struct device *dev = &sw->tb->nhi->pdev->dev;
++	struct device *dev = sw->tb->nhi->dev;
+ 	int len, res;
+ 
+ 	len = device_property_count_u8(dev, "ThunderboltDROM");
+diff --git a/drivers/thunderbolt/icm.c b/drivers/thunderbolt/icm.c
+--- a/drivers/thunderbolt/icm.c
++++ b/drivers/thunderbolt/icm.c
+@@ -2475,6 +2475,10 @@
+ 	struct icm *icm;
+ 	struct tb *tb;
+ 
++	/* Firmware connection managers only run on Intel PCIe host routers */
++	if (!nhi->pdev)
++		return NULL;
++
+ 	tb = tb_domain_alloc(nhi, ICM_TIMEOUT, sizeof(struct icm));
+ 	if (!tb)
+ 		return NULL;
+diff --git a/drivers/thunderbolt/nhi.h b/drivers/thunderbolt/nhi.h
+--- a/drivers/thunderbolt/nhi.h
++++ b/drivers/thunderbolt/nhi.h
+@@ -29,6 +29,10 @@
+ 
+ int nhi_mailbox_cmd(struct tb_nhi *nhi, enum nhi_mailbox_cmd cmd, u32 data);
+ enum nhi_fw_mode nhi_mailbox_mode(struct tb_nhi *nhi);
++bool nhi_handle_interrupts(struct tb_nhi *nhi);
++int nhi_probe(struct tb_nhi *nhi);
++void nhi_remove(struct tb_nhi *nhi);
++extern const struct dev_pm_ops nhi_pm_ops;
+ 
+ /**
+  * struct tb_nhi_ops - NHI specific optional operations
+@@ -38,6 +42,9 @@
+  * @runtime_suspend: NHI specific runtime_suspend hook
+  * @runtime_resume: NHI specific runtime_resume hook
+  * @shutdown: NHI specific shutdown
++ * @init_interrupts: NHI specific interrupt initialization hook
++ * @pcie_tunnel_get: A PCIe tunnel was created; hold Root Ports awake if needed
++ * @pcie_tunnel_put: A PCIe tunnel was destroyed; release Root Ports
+  */
+ struct tb_nhi_ops {
+ 	int (*init)(struct tb_nhi *nhi);
+@@ -46,6 +53,9 @@
+ 	int (*runtime_suspend)(struct tb_nhi *nhi);
+ 	int (*runtime_resume)(struct tb_nhi *nhi);
+ 	void (*shutdown)(struct tb_nhi *nhi);
++	int (*init_interrupts)(struct tb_nhi *nhi);
++	void (*pcie_tunnel_get)(struct tb_nhi *nhi);
++	void (*pcie_tunnel_put)(struct tb_nhi *nhi);
+ };
+ 
+ extern const struct tb_nhi_ops icl_nhi_ops;
+diff --git a/drivers/thunderbolt/nhi.c b/drivers/thunderbolt/nhi.c
+--- a/drivers/thunderbolt/nhi.c
++++ b/drivers/thunderbolt/nhi.c
+@@ -139,12 +139,12 @@
+ 	else
+ 		new = old & ~mask;
+ 
+-	dev_dbg(&ring->nhi->pdev->dev,
++	dev_dbg(ring->nhi->dev,
+ 		"%s interrupt at register %#x bit %d (%#x -> %#x)\n",
+ 		active ? "enabling" : "disabling", reg, interrupt_bit, old, new);
+ 
+ 	if (new == old)
+-		dev_WARN(&ring->nhi->pdev->dev,
++		dev_WARN(ring->nhi->dev,
+ 					 "interrupt for %s %d is already %s\n",
+ 					 RING_TYPE(ring), ring->hop,
+ 					 str_enabled_disabled(active));
+@@ -465,7 +465,7 @@
+ 	unsigned long irqflags;
+ 	int ret;
+ 
+-	if (!nhi->pdev->msix_enabled)
++	if (!nhi->pdev || !nhi->pdev->msix_enabled)
+ 		return 0;
+ 
+ 	ret = ida_alloc_max(&nhi->msix_ida, MSIX_MAX_VECS - 1, GFP_KERNEL);
+@@ -512,7 +512,7 @@
+ 	if (nhi->quirks & QUIRK_E2E) {
+ 		start_hop = RING_FIRST_USABLE_HOPID + 1;
+ 		if (ring->flags & RING_FLAG_E2E && !ring->is_tx) {
+-			dev_dbg(&nhi->pdev->dev, "quirking E2E TX HopID %u -> %u\n",
++			dev_dbg(nhi->dev, "quirking E2E TX HopID %u -> %u\n",
+ 				ring->e2e_tx_hop, RING_E2E_RESERVED_HOPID);
+ 			ring->e2e_tx_hop = RING_E2E_RESERVED_HOPID;
+ 		}
+@@ -543,23 +543,23 @@
+ 	}
+ 
+ 	if (ring->hop > 0 && ring->hop < start_hop) {
+-		dev_warn(&nhi->pdev->dev, "invalid hop: %d\n", ring->hop);
++		dev_warn(nhi->dev, "invalid hop: %d\n", ring->hop);
+ 		ret = -EINVAL;
+ 		goto err_unlock;
+ 	}
+ 	if (ring->hop < 0 || ring->hop >= nhi->hop_count) {
+-		dev_warn(&nhi->pdev->dev, "invalid hop: %d\n", ring->hop);
++		dev_warn(nhi->dev, "invalid hop: %d\n", ring->hop);
+ 		ret = -EINVAL;
+ 		goto err_unlock;
+ 	}
+ 	if (ring->is_tx && nhi->tx_rings[ring->hop]) {
+-		dev_warn(&nhi->pdev->dev, "TX hop %d already allocated\n",
++		dev_warn(nhi->dev, "TX hop %d already allocated\n",
+ 			 ring->hop);
+ 		ret = -EBUSY;
+ 		goto err_unlock;
+ 	}
+ 	if (!ring->is_tx && nhi->rx_rings[ring->hop]) {
+-		dev_warn(&nhi->pdev->dev, "RX hop %d already allocated\n",
++		dev_warn(nhi->dev, "RX hop %d already allocated\n",
+ 			 ring->hop);
+ 		ret = -EBUSY;
+ 		goto err_unlock;
+@@ -584,7 +584,7 @@
+ {
+ 	struct tb_ring *ring = NULL;
+ 
+-	dev_dbg(&nhi->pdev->dev, "allocating %s ring %d of size %d\n",
++	dev_dbg(nhi->dev, "allocating %s ring %d of size %d\n",
+ 		transmit ? "TX" : "RX", hop, size);
+ 
+ 	ring = kzalloc_obj(*ring);
+@@ -610,7 +610,7 @@
+ 	ring->start_poll = start_poll;
+ 	ring->poll_data = poll_data;
+ 
+-	ring->descriptors = dma_alloc_coherent(&ring->nhi->pdev->dev,
++	ring->descriptors = dma_alloc_coherent(ring->nhi->dev,
+ 			size * sizeof(*ring->descriptors),
+ 			&ring->descriptors_dma, GFP_KERNEL | __GFP_ZERO);
+ 	if (!ring->descriptors)
+@@ -627,7 +627,7 @@
+ err_release_msix:
+ 	ring_release_msix(ring);
+ err_free_descs:
+-	dma_free_coherent(&ring->nhi->pdev->dev,
++	dma_free_coherent(ring->nhi->dev,
+ 			  ring->size * sizeof(*ring->descriptors),
+ 			  ring->descriptors, ring->descriptors_dma);
+ err_free_ring:
+@@ -694,10 +694,10 @@
+ 	if (ring->nhi->going_away)
+ 		goto err;
+ 	if (ring->running) {
+-		dev_WARN(&ring->nhi->pdev->dev, "ring already started\n");
++		dev_WARN(ring->nhi->dev, "ring already started\n");
+ 		goto err;
+ 	}
+-	dev_dbg(&ring->nhi->pdev->dev, "starting %s %d\n",
++	dev_dbg(ring->nhi->dev, "starting %s %d\n",
+ 		RING_TYPE(ring), ring->hop);
+ 
+ 	if (ring->flags & RING_FLAG_FRAME) {
+@@ -734,11 +734,11 @@
+ 			hop &= REG_RX_OPTIONS_E2E_HOP_MASK;
+ 			flags |= hop;
+ 
+-			dev_dbg(&ring->nhi->pdev->dev,
++			dev_dbg(ring->nhi->dev,
+ 				"enabling E2E for %s %d with TX HopID %d\n",
+ 				RING_TYPE(ring), ring->hop, ring->e2e_tx_hop);
+ 		} else {
+-			dev_dbg(&ring->nhi->pdev->dev, "enabling E2E for %s %d\n",
++			dev_dbg(ring->nhi->dev, "enabling E2E for %s %d\n",
+ 				RING_TYPE(ring), ring->hop);
+ 		}
+ 
+@@ -772,12 +772,12 @@
+ {
+ 	spin_lock_irq(&ring->nhi->lock);
+ 	spin_lock(&ring->lock);
+-	dev_dbg(&ring->nhi->pdev->dev, "stopping %s %d\n",
++	dev_dbg(ring->nhi->dev, "stopping %s %d\n",
+ 		RING_TYPE(ring), ring->hop);
+ 	if (ring->nhi->going_away)
+ 		goto err;
+ 	if (!ring->running) {
+-		dev_WARN(&ring->nhi->pdev->dev, "%s %d already stopped\n",
++		dev_WARN(ring->nhi->dev, "%s %d already stopped\n",
+ 			 RING_TYPE(ring), ring->hop);
+ 		goto err;
+ 	}
+@@ -826,14 +826,14 @@
+ 		ring->nhi->rx_rings[ring->hop] = NULL;
+ 
+ 	if (ring->running) {
+-		dev_WARN(&ring->nhi->pdev->dev, "%s %d still running\n",
++		dev_WARN(ring->nhi->dev, "%s %d still running\n",
+ 			 RING_TYPE(ring), ring->hop);
+ 	}
+ 	spin_unlock_irq(&ring->nhi->lock);
+ 
+ 	ring_release_msix(ring);
+ 
+-	dma_free_coherent(&ring->nhi->pdev->dev,
++	dma_free_coherent(ring->nhi->dev,
+ 			  ring->size * sizeof(*ring->descriptors),
+ 			  ring->descriptors, ring->descriptors_dma);
+ 
+@@ -841,7 +841,7 @@
+ 	ring->descriptors_dma = 0;
+ 
+ 
+-	dev_dbg(&ring->nhi->pdev->dev, "freeing %s %d\n", RING_TYPE(ring),
++	dev_dbg(ring->nhi->dev, "freeing %s %d\n", RING_TYPE(ring),
+ 		ring->hop);
+ 
+ 	/*
+@@ -912,14 +912,14 @@
+ 	return (enum nhi_fw_mode)val;
+ }
+ 
+-static void nhi_interrupt_work(struct work_struct *work)
++bool nhi_handle_interrupts(struct tb_nhi *nhi)
+ {
+-	struct tb_nhi *nhi = container_of(work, typeof(*nhi), interrupt_work);
+ 	int value = 0; /* Suppress uninitialized usage warning. */
+ 	int bit;
+ 	int hop = -1;
+ 	int type = 0; /* current interrupt type 0: TX, 1: RX, 2: RX overflow */
+ 	struct tb_ring *ring;
++	bool handled = false;
+ 
+ 	spin_lock_irq(&nhi->lock);
+ 
+@@ -939,8 +939,9 @@
+ 		}
+ 		if ((value & (1 << (bit % 32))) == 0)
+ 			continue;
++		handled = true;
+ 		if (type == 2) {
+-			dev_warn(&nhi->pdev->dev,
++			dev_warn(nhi->dev,
+ 				 "RX overflow for ring %d\n",
+ 				 hop);
+ 			continue;
+@@ -950,7 +951,7 @@
+ 		else
+ 			ring = nhi->rx_rings[hop];
+ 		if (ring == NULL) {
+-			dev_warn(&nhi->pdev->dev,
++			dev_warn(nhi->dev,
+ 				 "got interrupt for inactive %s ring %d\n",
+ 				 type ? "RX" : "TX",
+ 				 hop);
+@@ -962,6 +963,16 @@
+ 		spin_unlock(&ring->lock);
+ 	}
+ 	spin_unlock_irq(&nhi->lock);
++
++	return handled;
++}
++EXPORT_SYMBOL_NS_GPL(nhi_handle_interrupts, "THUNDERBOLT_NHI");
++
++static void nhi_interrupt_work(struct work_struct *work)
++{
++	struct tb_nhi *nhi = container_of(work, typeof(*nhi), interrupt_work);
++
++	nhi_handle_interrupts(nhi);
+ }
+ 
+ static irqreturn_t nhi_msi(int irq, void *data)
+@@ -973,8 +984,7 @@
+ 
+ static int __nhi_suspend_noirq(struct device *dev, bool wakeup)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 	struct tb_nhi *nhi = tb->nhi;
+ 	int ret;
+ 
+@@ -998,21 +1008,19 @@
+ 
+ static int nhi_freeze_noirq(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 
+ 	return tb_domain_freeze_noirq(tb);
+ }
+ 
+ static int nhi_thaw_noirq(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 
+ 	return tb_domain_thaw_noirq(tb);
+ }
+ 
+-static bool nhi_wake_supported(struct pci_dev *pdev)
++static bool nhi_wake_supported(struct device *dev)
+ {
+ 	u8 val;
+ 
+@@ -1020,7 +1028,7 @@
+ 	 * If power rails are sustainable for wakeup from S4 this
+ 	 * property is set by the BIOS.
+ 	 */
+-	if (!device_property_read_u8(&pdev->dev, "WAKE_SUPPORTED", &val))
++	if (!device_property_read_u8(dev, "WAKE_SUPPORTED", &val))
+ 		return !!val;
+ 
+ 	return true;
+@@ -1028,10 +1036,9 @@
+ 
+ static int nhi_poweroff_noirq(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+ 	bool wakeup;
+ 
+-	wakeup = device_may_wakeup(dev) && nhi_wake_supported(pdev);
++	wakeup = device_may_wakeup(dev) && nhi_wake_supported(dev);
+ 	return __nhi_suspend_noirq(dev, wakeup);
+ }
+ 
+@@ -1053,8 +1060,7 @@
+ 
+ static int nhi_resume_noirq(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 	struct tb_nhi *nhi = tb->nhi;
+ 	int ret;
+ 
+@@ -1063,7 +1069,7 @@
+ 	 * unplugged last device which causes the host controller to go
+ 	 * away on PCs.
+ 	 */
+-	if (!pci_device_is_present(pdev)) {
++	if (nhi->pdev && !pci_device_is_present(nhi->pdev)) {
+ 		nhi->going_away = true;
+ 	} else {
+ 		if (nhi->ops && nhi->ops->resume_noirq) {
+@@ -1079,32 +1085,29 @@
+ 
+ static int nhi_suspend(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 
+ 	return tb_domain_suspend(tb);
+ }
+ 
+ static void nhi_complete(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 
+ 	/*
+ 	 * If we were runtime suspended when system suspend started,
+ 	 * schedule runtime resume now. It should bring the domain back
+ 	 * to functional state.
+ 	 */
+-	if (pm_runtime_suspended(&pdev->dev))
+-		pm_runtime_resume(&pdev->dev);
++	if (pm_runtime_suspended(dev))
++		pm_runtime_resume(dev);
+ 	else
+ 		tb_domain_complete(tb);
+ }
+ 
+ static int nhi_runtime_suspend(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 	struct tb_nhi *nhi = tb->nhi;
+ 	int ret;
+ 
+@@ -1122,8 +1125,7 @@
+ 
+ static int nhi_runtime_resume(struct device *dev)
+ {
+-	struct pci_dev *pdev = to_pci_dev(dev);
+-	struct tb *tb = pci_get_drvdata(pdev);
++	struct tb *tb = dev_get_drvdata(dev);
+ 	struct tb_nhi *nhi = tb->nhi;
+ 	int ret;
+ 
+@@ -1141,14 +1143,14 @@
+ {
+ 	int i;
+ 
+-	dev_dbg(&nhi->pdev->dev, "shutdown\n");
++	dev_dbg(nhi->dev, "shutdown\n");
+ 
+ 	for (i = 0; i < nhi->hop_count; i++) {
+ 		if (nhi->tx_rings[i])
+-			dev_WARN(&nhi->pdev->dev,
++			dev_WARN(nhi->dev,
+ 				 "TX ring %d is still active\n", i);
+ 		if (nhi->rx_rings[i])
+-			dev_WARN(&nhi->pdev->dev,
++			dev_WARN(nhi->dev,
+ 				 "RX ring %d is still active\n", i);
+ 	}
+ 	nhi_disable_interrupts(nhi);
+@@ -1156,8 +1158,8 @@
+ 	 * We have to release the irq before calling flush_work. Otherwise an
+ 	 * already executing IRQ handler could call schedule_work again.
+ 	 */
+-	if (!nhi->pdev->msix_enabled) {
+-		devm_free_irq(&nhi->pdev->dev, nhi->pdev->irq, nhi);
++	if (nhi->pdev && !nhi->pdev->msix_enabled) {
++		devm_free_irq(nhi->dev, nhi->pdev->irq, nhi);
+ 		flush_work(&nhi->interrupt_work);
+ 	}
+ 	ida_destroy(&nhi->msix_ida);
+@@ -1168,7 +1170,7 @@
+ 
+ static void nhi_check_quirks(struct tb_nhi *nhi)
+ {
+-	if (nhi->pdev->vendor == PCI_VENDOR_ID_INTEL) {
++	if (nhi->pdev && nhi->pdev->vendor == PCI_VENDOR_ID_INTEL) {
+ 		/*
+ 		 * Intel hardware supports auto clear of the interrupt
+ 		 * status register right after interrupt is being
+@@ -1227,7 +1229,7 @@
+ 	pci_walk_bus(bus, nhi_check_iommu_pdev, &port_ok);
+ 
+ 	nhi->iommu_dma_protection = port_ok;
+-	dev_dbg(&nhi->pdev->dev, "IOMMU DMA protection is %s\n",
++	dev_dbg(nhi->dev, "IOMMU DMA protection is %s\n",
+ 		str_enabled_disabled(port_ok));
+ }
+ 
+@@ -1242,7 +1244,7 @@
+ 		return;
+ 
+ 	if (!host_reset) {
+-		dev_dbg(&nhi->pdev->dev, "skipping host router reset\n");
++		dev_dbg(nhi->dev, "skipping host router reset\n");
+ 		return;
+ 	}
+ 
+@@ -1253,13 +1255,13 @@
+ 	do {
+ 		val = ioread32(nhi->iobase + REG_RESET);
+ 		if (!(val & REG_RESET_HRR)) {
+-			dev_warn(&nhi->pdev->dev, "host router reset successful\n");
++			dev_warn(nhi->dev, "host router reset successful\n");
+ 			return;
+ 		}
+ 		usleep_range(10, 20);
+ 	} while (ktime_before(ktime_get(), timeout));
+ 
+-	dev_warn(&nhi->pdev->dev, "timeout resetting host router\n");
++	dev_warn(nhi->dev, "timeout resetting host router\n");
+ }
+ 
+ static int nhi_init_msi(struct tb_nhi *nhi)
+@@ -1336,57 +1338,48 @@
+ 	return tb;
+ }
+ 
+-static int nhi_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++int nhi_probe(struct tb_nhi *nhi)
+ {
+-	struct device *dev = &pdev->dev;
+-	struct tb_nhi *nhi;
++	struct device *dev = nhi->dev;
+ 	struct tb *tb;
+ 	int res;
+ 
+-	if (!nhi_imr_valid(pdev))
+-		return dev_err_probe(dev, -ENODEV, "firmware image not valid, aborting\n");
+-
+-	res = pcim_enable_device(pdev);
+-	if (res)
+-		return dev_err_probe(dev, res, "cannot enable PCI device, aborting\n");
+-
+-	nhi = devm_kzalloc(&pdev->dev, sizeof(*nhi), GFP_KERNEL);
+-	if (!nhi)
+-		return -ENOMEM;
+-
+-	nhi->pdev = pdev;
+-	nhi->ops = (const struct tb_nhi_ops *)id->driver_data;
+-
+-	nhi->iobase = pcim_iomap_region(pdev, 0, "thunderbolt");
+-	res = PTR_ERR_OR_ZERO(nhi->iobase);
+-	if (res)
+-		return dev_err_probe(dev, res, "cannot obtain PCI resources, aborting\n");
+-
+ 	nhi->hop_count = ioread32(nhi->iobase + REG_CAPS) & 0x3ff;
+ 	dev_dbg(dev, "total paths: %d\n", nhi->hop_count);
+ 
+-	nhi->tx_rings = devm_kcalloc(&pdev->dev, nhi->hop_count,
++	nhi->tx_rings = devm_kcalloc(dev, nhi->hop_count,
+ 				     sizeof(*nhi->tx_rings), GFP_KERNEL);
+-	nhi->rx_rings = devm_kcalloc(&pdev->dev, nhi->hop_count,
++	nhi->rx_rings = devm_kcalloc(dev, nhi->hop_count,
+ 				     sizeof(*nhi->rx_rings), GFP_KERNEL);
+ 	if (!nhi->tx_rings || !nhi->rx_rings)
+ 		return -ENOMEM;
+ 
+ 	nhi_check_quirks(nhi);
+-	nhi_check_iommu(nhi);
++	if (nhi->pdev)
++		nhi_check_iommu(nhi);
+ 	nhi_reset(nhi);
+ 
+-	res = nhi_init_msi(nhi);
+-	if (res)
+-		return dev_err_probe(dev, res, "cannot enable MSI, aborting\n");
++	/* In case someone left them on. */
++	nhi_disable_interrupts(nhi);
++	nhi_enable_int_throttling(nhi);
++	ida_init(&nhi->msix_ida);
+ 
++	/* A level-triggered interrupt may already be pending when requested */
+ 	spin_lock_init(&nhi->lock);
+ 
+-	res = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
++	if (nhi->ops && nhi->ops->init_interrupts)
++		res = nhi->ops->init_interrupts(nhi);
++	else
++		res = nhi_init_msi(nhi);
++	if (res)
++		return dev_err_probe(dev, res, "cannot enable interrupts, aborting\n");
++
++	res = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(64));
+ 	if (res)
+ 		return dev_err_probe(dev, res, "failed to set DMA mask\n");
+ 
+-	pci_set_master(pdev);
++	if (nhi->pdev)
++		pci_set_master(nhi->pdev);
+ 
+ 	if (nhi->ops && nhi->ops->init) {
+ 		res = nhi->ops->init(nhi);
+@@ -1411,37 +1404,75 @@
+ 		nhi_shutdown(nhi);
+ 		return res;
+ 	}
+-	pci_set_drvdata(pdev, tb);
++	dev_set_drvdata(dev, tb);
+ 
+-	device_wakeup_enable(&pdev->dev);
++	device_wakeup_enable(dev);
+ 
+-	pm_runtime_allow(&pdev->dev);
+-	pm_runtime_set_autosuspend_delay(&pdev->dev, TB_AUTOSUSPEND_DELAY);
+-	pm_runtime_use_autosuspend(&pdev->dev);
+-	pm_runtime_put_autosuspend(&pdev->dev);
++	pm_runtime_allow(dev);
++	pm_runtime_set_autosuspend_delay(dev, TB_AUTOSUSPEND_DELAY);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_put_autosuspend(dev);
+ 
+ 	return 0;
+ }
++EXPORT_SYMBOL_NS_GPL(nhi_probe, "THUNDERBOLT_NHI");
+ 
+-static void nhi_remove(struct pci_dev *pdev)
++void nhi_remove(struct tb_nhi *nhi)
+ {
+-	struct tb *tb = pci_get_drvdata(pdev);
+-	struct tb_nhi *nhi = tb->nhi;
++	struct device *dev = nhi->dev;
++	struct tb *tb = dev_get_drvdata(dev);
+ 
+-	pm_runtime_get_sync(&pdev->dev);
+-	pm_runtime_dont_use_autosuspend(&pdev->dev);
+-	pm_runtime_forbid(&pdev->dev);
++	pm_runtime_get_sync(dev);
++	pm_runtime_dont_use_autosuspend(dev);
++	pm_runtime_forbid(dev);
+ 
+ 	tb_domain_remove(tb);
+ 	nhi_shutdown(nhi);
+ }
++EXPORT_SYMBOL_NS_GPL(nhi_remove, "THUNDERBOLT_NHI");
++
++static int nhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
++{
++	struct device *dev = &pdev->dev;
++	struct tb_nhi *nhi;
++	int res;
++
++	if (!nhi_imr_valid(pdev))
++		return dev_err_probe(dev, -ENODEV, "firmware image not valid, aborting\n");
++
++	res = pcim_enable_device(pdev);
++	if (res)
++		return dev_err_probe(dev, res, "cannot enable PCI device, aborting\n");
++
++	nhi = devm_kzalloc(dev, sizeof(*nhi), GFP_KERNEL);
++	if (!nhi)
++		return -ENOMEM;
++
++	nhi->dev = dev;
++	nhi->pdev = pdev;
++	nhi->ops = (const struct tb_nhi_ops *)id->driver_data;
++
++	nhi->iobase = pcim_iomap_region(pdev, 0, "thunderbolt");
++	res = PTR_ERR_OR_ZERO(nhi->iobase);
++	if (res)
++		return dev_err_probe(dev, res, "cannot obtain PCI resources, aborting\n");
++
++	return nhi_probe(nhi);
++}
++
++static void nhi_pci_remove(struct pci_dev *pdev)
++{
++	struct tb *tb = pci_get_drvdata(pdev);
++
++	nhi_remove(tb->nhi);
++}
+ 
+ /*
+  * The tunneled pci bridges are siblings of us. Use resume_noirq to reenable
+  * the tunnels asap. A corresponding pci quirk blocks the downstream bridges
+  * resume_noirq until we are done.
+  */
+-static const struct dev_pm_ops nhi_pm_ops = {
++const struct dev_pm_ops nhi_pm_ops = {
+ 	.suspend_noirq = nhi_suspend_noirq,
+ 	.resume_noirq = nhi_resume_noirq,
+ 	.freeze_noirq = nhi_freeze_noirq,  /*
+@@ -1457,6 +1488,7 @@
+ 	.runtime_suspend = nhi_runtime_suspend,
+ 	.runtime_resume = nhi_runtime_resume,
+ };
++EXPORT_SYMBOL_NS_GPL(nhi_pm_ops, "THUNDERBOLT_NHI");
+ 
+ static struct pci_device_id nhi_ids[] = {
+ 	/*
+@@ -1556,9 +1588,9 @@
+ static struct pci_driver nhi_driver = {
+ 	.name = "thunderbolt",
+ 	.id_table = nhi_ids,
+-	.probe = nhi_probe,
+-	.remove = nhi_remove,
+-	.shutdown = nhi_remove,
++	.probe = nhi_pci_probe,
++	.remove = nhi_pci_remove,
++	.shutdown = nhi_pci_remove,
+ 	.driver.pm = &nhi_pm_ops,
+ };
+ 
+diff --git a/drivers/thunderbolt/nhi_platform.c b/drivers/thunderbolt/nhi_platform.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/thunderbolt/nhi_platform.c
+@@ -0,0 +1,365 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Thunderbolt driver - USB4 host interfaces described by ACPI
++ *
++ * Some Arm SoCs expose their USB4 host interfaces as memory-mapped platform
++ * devices (ACPI0015) with a wired interrupt, rather than as PCIe NHIs. The
++ * registers follow the USB4 specification, so the NHI core drives them; this
++ * glue maps them, powers the host router and services the interrupt.
++ */
++
++#include <linux/acpi.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/iommu.h>
++#include <linux/module.h>
++#include <linux/pci.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/slab.h>
++#include <linux/string_choices.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
++
++#include "nhi.h"
++#include "nhi_regs.h"
++#include "tb.h"
++
++/*
++ * Three status bits per path start at REG_RING_NOTIFY_BASE, and the 64 bits
++ * there end where REG_RING_INT_CLEAR begins.
++ */
++#define NHI_PLAT_MAX_PATHS	21
++
++#define NHI_PLAT_MAX_PORTS	4
++
++struct nhi_plat;
++
++/**
++ * struct nhi_plat_data - Platform specific host router handling
++ * @power_on: Power the host router before its registers are accessed
++ * @no_firmware_tunnels: The firmware has no connection manager, so no PCIe
++ * 			 tunnel exists before this driver creates one
++ * @ports_cannot_wake: The Root Ports cannot signal a hotplug from D3hot or
++ * 		       D3cold, so keep them in D0 while a PCIe tunnel exists
++ */
++struct nhi_plat_data {
++	int (*power_on)(struct nhi_plat *np);
++	bool no_firmware_tunnels;
++	bool ports_cannot_wake;
++};
++
++/**
++ * struct nhi_plat - USB4 host interface described by ACPI
++ * @nhi: NHI device
++ * @data: Platform specific handling
++ * @irq: The interrupt every ring is signalled through
++ * @irq_requested: @irq is currently requested
++ * @pwrap: SSPM power control handle (NVIDIA N1x)
++ * @ports: The PCIe Root Ports this host interface tunnels through
++ * @nports: Number of @ports
++ */
++struct nhi_plat {
++	struct tb_nhi nhi;
++	const struct nhi_plat_data *data;
++	int irq;
++	bool irq_requested;
++	void *pwrap;
++	struct pci_dev *ports[NHI_PLAT_MAX_PORTS];
++	unsigned int nports;
++};
++
++static inline struct nhi_plat *nhi_to_plat(struct tb_nhi *nhi)
++{
++	return container_of(nhi, struct nhi_plat, nhi);
++}
++
++static irqreturn_t nhi_plat_irq_thread(int irq, void *data)
++{
++	struct tb_nhi *nhi = data;
++
++	return nhi_handle_interrupts(nhi) ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/*
++ * The interrupt is level-triggered and stays asserted until the notification
++ * registers are read, so keep it masked until the thread has read them.
++ */
++static int nhi_plat_init_interrupts(struct tb_nhi *nhi)
++{
++	struct nhi_plat *np = nhi_to_plat(nhi);
++	int ret;
++
++	ret = devm_request_threaded_irq(nhi->dev, np->irq, NULL,
++					nhi_plat_irq_thread,
++					IRQF_ONESHOT | IRQF_NO_SUSPEND,
++					dev_name(nhi->dev), nhi);
++	if (!ret)
++		np->irq_requested = true;
++
++	return ret;
++}
++
++/* Called when the host interface is shut down, so nothing reads it after */
++static void nhi_plat_shutdown(struct tb_nhi *nhi)
++{
++	struct nhi_plat *np = nhi_to_plat(nhi);
++
++	if (np->irq_requested) {
++		devm_free_irq(nhi->dev, np->irq, nhi);
++		np->irq_requested = false;
++	}
++}
++
++/*
++ * pciehp turns a Root Port's hotplug interrupt off when the port runtime
++ * suspends, and relies on a wake to bring it back. Ports that cannot wake
++ * never notice the link of a PCIe tunnel coming up behind them, so the
++ * devices behind it never appear. Keep them in D0 while a tunnel exists;
++ * resuming one has pciehp check the slot for a link it missed.
++ */
++static void nhi_plat_pcie_tunnel_get(struct tb_nhi *nhi)
++{
++	struct nhi_plat *np = nhi_to_plat(nhi);
++	unsigned int i;
++
++	if (!np->data->ports_cannot_wake)
++		return;
++
++	for (i = 0; i < np->nports; i++)
++		pm_runtime_get_sync(&np->ports[i]->dev);
++}
++
++static void nhi_plat_pcie_tunnel_put(struct tb_nhi *nhi)
++{
++	struct nhi_plat *np = nhi_to_plat(nhi);
++	unsigned int i;
++
++	if (!np->data->ports_cannot_wake)
++		return;
++
++	for (i = 0; i < np->nports; i++)
++		pm_runtime_put_autosuspend(&np->ports[i]->dev);
++}
++
++static const struct tb_nhi_ops nhi_plat_ops = {
++	.init_interrupts = nhi_plat_init_interrupts,
++	.shutdown = nhi_plat_shutdown,
++	.pcie_tunnel_get = nhi_plat_pcie_tunnel_get,
++	.pcie_tunnel_put = nhi_plat_pcie_tunnel_put,
++};
++
++/*
++ * NVIDIA N1x: the host routers are powered through the SSPM. The firmware
++ * leaves them powered at boot, but power_wrap can release them once xHCI is
++ * up, after which the SSPM stops answering for them altogether. A request
++ * then hangs it and resets the SoC, so refuse to touch them in that case.
++ *
++ * They are never powered down again: the SSPM can turn a host router off,
++ * but turning it back on does not restore what the boot firmware set up, and
++ * the router no longer answers until the next boot.
++ */
++static int nhi_nvda8100_power_on(struct nhi_plat *np)
++{
++	struct device *dev = np->nhi.dev;
++	struct acpi_buffer path = { ACPI_ALLOCATE_BUFFER, NULL };
++	int ret;
++
++	if (mtk_pwrap_usb4_released())
++		return dev_err_probe(dev, -ENODEV,
++				     "USB4 resources are released, boot with power_wrap_drv.usb4_release=0\n");
++
++	if (!np->pwrap) {
++		if (ACPI_FAILURE(acpi_get_name(ACPI_HANDLE(dev), ACPI_FULL_PATHNAME,
++					       &path)))
++			return -ENODEV;
++		np->pwrap = mtk_pwrap_dev_probe(path.pointer);
++		kfree(path.pointer);
++		if (!np->pwrap)
++			return dev_err_probe(dev, -ENODEV,
++					     "no SSPM power control for the host router\n");
++	}
++
++	ret = mtk_pwrap_dev_resume(np->pwrap, 0);
++	if (ret)
++		return dev_err_probe(dev, ret, "cannot power the host router\n");
++
++	return 0;
++}
++
++static const struct nhi_plat_data nhi_nvda8100_data = {
++	.power_on = nhi_nvda8100_power_on,
++	.no_firmware_tunnels = true,
++	.ports_cannot_wake = true,
++};
++
++/* The PCIe ports this host interface tunnels through point back at it */
++static void nhi_plat_find_ports(struct nhi_plat *np)
++{
++	struct tb_nhi *nhi = &np->nhi;
++	struct pci_dev *pdev = NULL;
++	struct fwnode_handle *fwnode;
++
++	for_each_pci_dev(pdev) {
++		if (!pci_is_pcie(pdev) ||
++		    pci_pcie_type(pdev) != PCI_EXP_TYPE_ROOT_PORT)
++			continue;
++
++		fwnode = fwnode_find_reference(dev_fwnode(&pdev->dev),
++					       "usb4-host-interface", 0);
++		if (IS_ERR(fwnode))
++			continue;
++
++		if (fwnode == dev_fwnode(nhi->dev)) {
++			if (np->nports < ARRAY_SIZE(np->ports))
++				np->ports[np->nports++] = pci_dev_get(pdev);
++			else
++				dev_warn(nhi->dev, "ignoring Root Port %s\n",
++					 pci_name(pdev));
++		}
++		fwnode_handle_put(fwnode);
++	}
++}
++
++static void nhi_plat_put_ports(struct nhi_plat *np)
++{
++	while (np->nports)
++		pci_dev_put(np->ports[--np->nports]);
++}
++
++/*
++ * DMA from what is plugged in is contained when every Root Port this host
++ * interface tunnels through is external facing and behind an IOMMU: the
++ * devices below are then untrusted, and the IOMMU core translates the port's
++ * group, which they join when the port has no ACS.
++ *
++ * The PCI glue also wants IOMMU_CAP_PRE_BOOT_PROTECTION, which no Arm SMMU
++ * reports. It covers devices the firmware tunneled before the OS set up the
++ * IOMMU, which cannot exist when the firmware has no connection manager.
++ */
++static void nhi_plat_check_iommu(struct nhi_plat *np)
++{
++	struct tb_nhi *nhi = &np->nhi;
++	bool protected = np->nports;
++	unsigned int i;
++
++	if (!np->data->no_firmware_tunnels)
++		return;
++
++	for (i = 0; i < np->nports; i++) {
++		struct pci_dev *pdev = np->ports[i];
++
++		if (!pdev->external_facing ||
++		    !device_iommu_mapped(&pdev->dev)) {
++			dev_dbg(nhi->dev, "%s is not protected\n",
++				pci_name(pdev));
++			protected = false;
++		}
++	}
++
++	nhi->iommu_dma_protection = protected;
++	dev_dbg(nhi->dev, "IOMMU DMA protection is %s\n",
++		str_enabled_disabled(nhi->iommu_dma_protection));
++}
++
++static int nhi_plat_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct resource *res;
++	struct nhi_plat *np;
++	struct tb_nhi *nhi;
++	u32 caps, paths;
++	int ret;
++
++	np = devm_kzalloc(dev, sizeof(*np), GFP_KERNEL);
++	if (!np)
++		return -ENOMEM;
++
++	np->data = device_get_match_data(dev);
++	nhi = &np->nhi;
++	nhi->dev = dev;
++	nhi->ops = &nhi_plat_ops;
++
++	nhi->iobase = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(nhi->iobase))
++		return dev_err_probe(dev, PTR_ERR(nhi->iobase),
++				     "cannot map the host interface registers\n");
++	if (resource_size(res) < REG_RESET + 4)
++		return dev_err_probe(dev, -ENODEV,
++				     "host interface register window too small\n");
++
++	np->irq = platform_get_irq(pdev, 0);
++	if (np->irq < 0)
++		return np->irq;
++
++	if (np->data->power_on) {
++		ret = np->data->power_on(np);
++		if (ret)
++			return ret;
++	}
++
++	/* nhi_probe() sizes everything from the path count; check it first */
++	caps = ioread32(nhi->iobase + REG_CAPS);
++	paths = caps & 0x3ff;
++	if (!paths || paths > NHI_PLAT_MAX_PATHS)
++		return dev_err_probe(dev, -ENODEV,
++				     "unexpected host interface capabilities %#x\n", caps);
++
++	nhi_plat_find_ports(np);
++	nhi_plat_check_iommu(np);
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		goto err_put;
++
++	ret = nhi_probe(nhi);
++	if (ret)
++		goto err_put;
++
++	/*
++	 * Nothing would notice a device being plugged in while the host router
++	 * is runtime suspended, as there is no wake interrupt support yet.
++	 */
++	pm_runtime_forbid(dev);
++
++	return 0;
++
++err_put:
++	pm_runtime_put_noidle(dev);
++	nhi_plat_shutdown(nhi);
++	nhi_plat_put_ports(np);
++	return ret;
++}
++
++static void nhi_plat_remove(struct platform_device *pdev)
++{
++	struct tb *tb = platform_get_drvdata(pdev);
++	struct nhi_plat *np = nhi_to_plat(tb->nhi);
++
++	nhi_remove(tb->nhi);
++	nhi_plat_put_ports(np);
++}
++
++static const struct acpi_device_id nhi_plat_acpi_ids[] = {
++	{ "NVDA8100", (kernel_ulong_t)&nhi_nvda8100_data },
++	{ }
++};
++MODULE_DEVICE_TABLE(acpi, nhi_plat_acpi_ids);
++
++static struct platform_driver nhi_plat_driver = {
++	.driver = {
++		.name = "thunderbolt-platform",
++		.acpi_match_table = nhi_plat_acpi_ids,
++		.pm = &nhi_pm_ops,
++		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
++	},
++	.probe = nhi_plat_probe,
++	.remove = nhi_plat_remove,
++	.shutdown = nhi_plat_remove,
++};
++module_platform_driver(nhi_plat_driver);
++
++MODULE_IMPORT_NS("THUNDERBOLT_NHI");
++MODULE_DESCRIPTION("USB4 host interfaces described by ACPI");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/thunderbolt/switch.c b/drivers/thunderbolt/switch.c
+--- a/drivers/thunderbolt/switch.c
++++ b/drivers/thunderbolt/switch.c
+@@ -219,7 +219,7 @@
+ 	 * itself. To be on the safe side keep the root port in D0 during
+ 	 * the whole upgrade process.
+ 	 */
+-	root_port = pcie_find_root_port(sw->tb->nhi->pdev);
++	root_port = sw->tb->nhi->pdev ? pcie_find_root_port(sw->tb->nhi->pdev) : NULL;
+ 	if (root_port)
+ 		pm_runtime_get_noresume(&root_port->dev);
+ }
+@@ -228,7 +228,7 @@
+ {
+ 	struct pci_dev *root_port;
+ 
+-	root_port = pcie_find_root_port(sw->tb->nhi->pdev);
++	root_port = sw->tb->nhi->pdev ? pcie_find_root_port(sw->tb->nhi->pdev) : NULL;
+ 	if (root_port)
+ 		pm_runtime_put(&root_port->dev);
+ }
+diff --git a/drivers/thunderbolt/tb.c b/drivers/thunderbolt/tb.c
+--- a/drivers/thunderbolt/tb.c
++++ b/drivers/thunderbolt/tb.c
+@@ -84,6 +84,7 @@
+ 	struct notifier_block pci_nb;
+ 	bool display_bound;
+ 	struct work_struct display_retry_work;
++	bool kept_awake;
+ };
+ 
+ static inline struct tb *tcm_to_tb(struct tb_cm *tcm)
+@@ -3250,7 +3251,15 @@
+ 	struct tb_cm *tcm = tb_priv(tb);
+ 
+ 	tb_dbg(tb, "suspending...\n");
+-	tb_disconnect_and_release_dp(tb);
++	tcm->kept_awake = tb->root_switch->quirks & QUIRK_NO_SYSTEM_SLEEP;
++	/*
++	 * The DP tunnels come back through the plug events of routers
++	 * that were reset. Routers kept awake send none, so keep their
++	 * DP tunnels too: the monitors then see the display turned off,
++	 * as they do when the screen blanks.
++	 */
++	if (!tcm->kept_awake)
++		tb_disconnect_and_release_dp(tb);
+ 	tb_switch_exit_redrive(tb->root_switch);
+ 	tb_switch_suspend(tb->root_switch, false);
+ 	tcm->hotplug_active = false; /* signal tb_handle_hotplug to quit */
+@@ -3313,6 +3322,20 @@
+ 	tb_restore_children(tb->root_switch);
+ 
+ 	/*
++	 * Routers kept awake still carry the paths of all our tunnels,
++	 * and the devices behind them stayed connected. Tearing
++	 * the tunnels down and building them again here only drops those
++	 * devices: the USB3 tunnel then fails to get its bandwidth back
++	 * and the xHCI behind it stops responding. Keep them, as runtime
++	 * resume does.
++	 */
++	if (tcm->kept_awake) {
++		tcm->kept_awake = false;
++		tb_dbg(tb, "routers stayed awake, keeping tunnels\n");
++		goto out;
++	}
++
++	/*
+ 	 * If we get here from suspend to disk the boot firmware or the
+ 	 * restore kernel might have created tunnels of its own. Since
+ 	 * we cannot be sure they are usable for us we find and tear
+@@ -3344,6 +3367,7 @@
+ 		tb_dbg(tb, "tunnels restarted, sleeping for 100ms\n");
+ 		msleep(100);
+ 	}
++out:
+ 	tb_switch_enter_redrive(tb->root_switch);
+ 	 /* Allow tb_handle_hotplug to progress events */
+ 	tcm->hotplug_active = true;
+@@ -3488,7 +3512,7 @@
+ 	struct pci_dev *upstream, *pdev;
+ 	bool ret;
+ 
+-	if (!x86_apple_machine)
++	if (!x86_apple_machine || !nhi->pdev)
+ 		return false;
+ 
+ 	switch (nhi->pdev->device) {
+diff --git a/drivers/thunderbolt/tb.h b/drivers/thunderbolt/tb.h
+--- a/drivers/thunderbolt/tb.h
++++ b/drivers/thunderbolt/tb.h
+@@ -730,11 +730,11 @@
+ 			    length);
+ }
+ 
+-#define tb_err(tb, fmt, arg...) dev_err(&(tb)->nhi->pdev->dev, fmt, ## arg)
+-#define tb_WARN(tb, fmt, arg...) dev_WARN(&(tb)->nhi->pdev->dev, fmt, ## arg)
+-#define tb_warn(tb, fmt, arg...) dev_warn(&(tb)->nhi->pdev->dev, fmt, ## arg)
+-#define tb_info(tb, fmt, arg...) dev_info(&(tb)->nhi->pdev->dev, fmt, ## arg)
+-#define tb_dbg(tb, fmt, arg...) dev_dbg(&(tb)->nhi->pdev->dev, fmt, ## arg)
++#define tb_err(tb, fmt, arg...) dev_err((tb)->nhi->dev, fmt, ## arg)
++#define tb_WARN(tb, fmt, arg...) dev_WARN((tb)->nhi->dev, fmt, ## arg)
++#define tb_warn(tb, fmt, arg...) dev_warn((tb)->nhi->dev, fmt, ## arg)
++#define tb_info(tb, fmt, arg...) dev_info((tb)->nhi->dev, fmt, ## arg)
++#define tb_dbg(tb, fmt, arg...) dev_dbg((tb)->nhi->dev, fmt, ## arg)
+ 
+ #define __TB_SW_PRINT(level, sw, fmt, arg...)           \
+ 	do {                                            \
+diff --git a/drivers/thunderbolt/tunnel.c b/drivers/thunderbolt/tunnel.c
+--- a/drivers/thunderbolt/tunnel.c
++++ b/drivers/thunderbolt/tunnel.c
+@@ -364,6 +364,32 @@
+ 	return 0;
+ }
+ 
++static void tb_pci_destroy(struct tb_tunnel *tunnel)
++{
++	struct tb_nhi *nhi = tunnel->tb->nhi;
++
++	if (nhi->ops && nhi->ops->pcie_tunnel_put)
++		nhi->ops->pcie_tunnel_put(nhi);
++}
++
++/*
++ * Some hosts' PCIe ports cannot signal a hotplug once they have runtime
++ * suspended, so the link of a tunnel that comes up behind one goes unnoticed.
++ * Let the NHI glue keep them powered for as long as the tunnel exists.
++ */
++static void tb_pci_hold_ports(struct tb_tunnel *tunnel)
++{
++	struct tb_nhi *nhi;
++
++	if (!tunnel->tb)
++		return;
++
++	nhi = tunnel->tb->nhi;
++	if (nhi->ops && nhi->ops->pcie_tunnel_get)
++		nhi->ops->pcie_tunnel_get(nhi);
++	tunnel->destroy = tb_pci_destroy;
++}
++
+ static int tb_pci_activate(struct tb_tunnel *tunnel, bool activate)
+ {
+ 	int res;
+@@ -470,6 +496,7 @@
+ 
+ 	tunnel->activate = tb_pci_activate;
+ 	tunnel->src_port = down;
++	tb_pci_hold_ports(tunnel);
+ 
+ 	/*
+ 	 * Discover both paths even if they are not complete. We will
+@@ -550,6 +577,7 @@
+ 	tunnel->activate = tb_pci_activate;
+ 	tunnel->src_port = down;
+ 	tunnel->dst_port = up;
++	tb_pci_hold_ports(tunnel);
+ 
+ 	path = tb_path_alloc(tb, down, TB_PCI_HOPID, up, TB_PCI_HOPID, 0,
+ 			     "PCIe Down");
+diff --git a/drivers/thunderbolt/usb4_port.c b/drivers/thunderbolt/usb4_port.c
+--- a/drivers/thunderbolt/usb4_port.c
++++ b/drivers/thunderbolt/usb4_port.c
+@@ -138,7 +138,7 @@
+ 		return false;
+ 
+ 	/* Check if USB3 fwnode references same NHI where USB4 port resides */
+-	if (!device_match_fwnode(&nhi->pdev->dev, nhi_fwnode))
++	if (!device_match_fwnode(nhi->dev, nhi_fwnode))
+ 		return false;
+ 
+ 	if (fwnode_property_read_u8(usb3_port_fwnode, "usb4-port-number", &usb4_port_num))
+diff --git a/drivers/thunderbolt/Kconfig b/drivers/thunderbolt/Kconfig
+--- a/drivers/thunderbolt/Kconfig
++++ b/drivers/thunderbolt/Kconfig
+@@ -47,6 +47,17 @@
+ 	depends on USB4 && KUNIT=y
+ 	default KUNIT_ALL_TESTS
+ 
++config USB4_PLATFORM_NHI
++	tristate "USB4 host interfaces described by ACPI"
++	depends on ACPI
++	help
++	  Support for USB4 host interfaces that are memory-mapped platform
++	  devices described by ACPI rather than PCIe devices, such as those
++	  of the NVIDIA N1x.
++
++	  To compile this driver as a module, choose M here. The module will
++	  be called thunderbolt_platform.
++
+ config USB4_DMA_TEST
+ 	tristate "DMA traffic test driver"
+ 	depends on DEBUG_FS
+diff --git a/drivers/thunderbolt/Makefile b/drivers/thunderbolt/Makefile
+--- a/drivers/thunderbolt/Makefile
++++ b/drivers/thunderbolt/Makefile
+@@ -10,5 +10,8 @@
+ thunderbolt-${CONFIG_USB4_KUNIT_TEST} += test.o
+ CFLAGS_test.o += $(DISABLE_STRUCTLEAK_PLUGIN)
+ 
++thunderbolt_platform-y := nhi_platform.o
++obj-$(CONFIG_USB4_PLATFORM_NHI) += thunderbolt_platform.o
++
+ thunderbolt_dma_test-${CONFIG_USB4_DMA_TEST} += dma_test.o
+ obj-$(CONFIG_USB4_DMA_TEST) += thunderbolt_dma_test.o

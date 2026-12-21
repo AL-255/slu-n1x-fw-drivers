@@ -6,7 +6,7 @@ Reproducible Linux ARM64 release package (`7.0.14-slu-n1x` + `nvidia-open 620.73
 
 ## Quick Start: Build & Flash Dual-Boot Ubuntu 26.04 Desktop from Windows
 
-You can build and install a ready-to-boot **Ubuntu 26.04.1 ARM64 Desktop (GNOME/Wayland)** system — complete with kernel **`7.0.14-slu-n1x`** (all 21 active N1X/Surface patches + Ubuntu 26.04 baseline kernel features including `iptables`/`ip6tables`/`nftables`/conntrack/NAT, containers, WireGuard, AppArmor, `CONFIG_HID_HAPTIC=y`), `slu_n1x_carveout.ko`, patched **`nvidia-open 620.73.04`**, and **dual-boot ARM64 GRUB** alongside Windows Boot Manager — directly from Windows using WSL2 (**no USB stick and no Microsoft Store WSL app required**).
+You can build and install a ready-to-boot **Ubuntu 26.04.1 ARM64 Desktop (GNOME/Wayland)** system — complete with kernel **`7.0.14-slu-n1x`** (all 30 active N1X/Surface kernel patches + Ubuntu 26.04 baseline kernel features including `iptables`/`ip6tables`/`nftables`/conntrack/NAT, containers, WireGuard, AppArmor, `CONFIG_HID_HAPTIC=y`, `CONFIG_UDMABUF=y`, USB4 platform NHI, SAM HID UCSI, SCP0/SPI-HID sensor hub), `slu_n1x_carveout.ko`, patched **`nvidia-open 620.73.04`** (`0017` + `0030`), MT8901 SoundWire Link 0 ALSA UCM2 audio routing, and **dual-boot ARM64 GRUB** alongside Windows Boot Manager — directly from Windows using WSL2 (**no USB stick and no Microsoft Store WSL app required**).
 
 ### 1. Prepare Windows, WSL2, & Empty GPT Linux Partition (Elevated PowerShell)
 
@@ -48,7 +48,7 @@ wsl.exe --import slu-n1x-builder "$work\wsl-builder" "$work\ubuntu-base-26.04.1-
 
 ### 3. Build Kernel, Drivers, Ubuntu 26.04 Desktop Rootfs, & Standalone GRUB in WSL2
 
-[`linux-release/build-ubuntu-desktop-in-wsl.sh`](linux-release/build-ubuntu-desktop-in-wsl.sh) compiles `7.0.14-slu-n1x` (with Ubuntu 26.04 baseline features + all 21 active patches), `slu_n1x_carveout.ko`, and patched `nvidia-open 620.73.04`, populates a 10 GiB `ext4` Ubuntu 26.04 Desktop image (`slu-rootfs.img`, which auto-expands online to fill your full Linux partition on first boot via `slu-n1x-resizefs.service`), and stages standalone ARM64 GRUB (`grubaa64.efi`, `grub.cfg`, `vmlinuz`, `initrd.img`) to Windows:
+[`linux-release/build-ubuntu-desktop-in-wsl.sh`](linux-release/build-ubuntu-desktop-in-wsl.sh) compiles `7.0.14-slu-n1x` (with Ubuntu 26.04 baseline features + all 30 active kernel patches `0001`–`0033`), `slu_n1x_carveout.ko`, and patched `nvidia-open 620.73.04` (`0017` + `0030`), installs the MT8901 SoundWire Link 0 ALSA UCM2 profile + GB20B Wayland/CPPC anti-stutter & power configuration, populates a 12 GiB `ext4` Ubuntu 26.04 Desktop image (`slu-rootfs.img`, which auto-expands online and configures `/swapfile` S4 hibernation on first boot via `slu-n1x-firstboot-storage.service`), and stages standalone ARM64 GRUB (`grubaa64.efi`, `grub.cfg`, `vmlinuz`, `initrd.img`) to Windows:
 
 ```powershell
 wsl.exe -d slu-n1x-builder -- bash -c "sed -i 's/\r$//' /mnt/c/Users/$env:USERNAME/github/slu-n1x-fw-drivers/linux-release/build-ubuntu-desktop-in-wsl.sh && LINUX_USER=myuser LINUX_PASS='MyPassword' bash /mnt/c/Users/$env:USERNAME/github/slu-n1x-fw-drivers/linux-release/build-ubuntu-desktop-in-wsl.sh"
@@ -74,7 +74,7 @@ Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, 
 
 ## Full Bring-Up Guide, Patch Manifest & Automated S4 Test Suite (`linux-release/`)
 
-- **[linux-release/README.md](linux-release/README.md)** — **Complete, hardware-validated bring-up guide** covering all 23 patch files (`0001`–`0023`), [`build-in-wsl.sh`](linux-release/build-in-wsl.sh) (headless bring-up + automated `s2idle`/Hybrid-Sleep/S4-Hibernation test image), ALSA SoundWire speaker/headphone routing, and critical bring-up lessons from Boots #1–#25.
+- **[linux-release/README.md](linux-release/README.md)** — **Complete, hardware-validated bring-up guide** covering all 33 patch files (`0001`–`0033`), [`build-ubuntu-desktop-in-wsl.sh`](linux-release/build-ubuntu-desktop-in-wsl.sh) (full Ubuntu Desktop builder), [`update-partition-incremental.ps1`](linux-release/update-partition-incremental.ps1) (non-destructive in-place kernel/module updater), [`build-in-wsl.sh`](linux-release/build-in-wsl.sh) (headless bring-up + automated `s2idle`/Hybrid-Sleep/S4-Hibernation test image), ALSA SoundWire UCM2 speaker/headphone/mic routing, and critical bring-up lessons from Boots #1–#25.
 
 ## Linux Driver Development & Architecture Guides (`docs/`)
 
@@ -83,7 +83,8 @@ Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, 
 3. **[docs/linux-subsystem-driver-guides.md](docs/linux-subsystem-driver-guides.md)** — Per-subsystem guides mapping N1X devices to upstream Linux drivers (`8250_mtk`, `i2c-mt65xx`, `spi-mt65xx`, `pinctrl-mediatek`, `arm_scmi`, `surface_aggregator`, `i2c-hid-acpi`, `open-gpu-kernel-modules`/`nova`, `mt7925e`, `btusb`, `xhci-plat`, `thunderbolt`, `sound/soc/sdca/` + `rt721`/`rt1320`, MediaTek ISP8/GCE).
 4. **[docs/n1x-ubuntu-sleep-hibernation-root-cause.md](docs/n1x-ubuntu-sleep-hibernation-root-cause.md)** — Source-code-level root-cause analysis of Ubuntu 26.04 N1X `s2idle`/`deep` sleep and hibernation (S4) failures across `NVIDIA/NV-Kernels`, Canonical `ppa:canonical-nvidia/rtx-spark`, `NVIDIA/open-gpu-kernel-modules`, and community N1X patches, cross-checked against Surface Laptop Ultra hardware.
 5. **[docs/linux-system-architecture-layers.md](docs/linux-system-architecture-layers.md)** — Layer-by-layer Linux system architecture mapping every Surface Laptop Ultra + N1X hardware block to core kernel (`=y`), loadable modules (`=m`), initramfs, `/lib/firmware`, `udev`/`systemd`, PipeWire/`libcamera`/compositor, and clarifying where `IBus` fits.
-6. **[docs/ubuntu-desktop-scout-findings.md](docs/ubuntu-desktop-scout-findings.md)** — Live Ubuntu 26.04 Desktop hardware audit, closed desktop fixes (Elan `04F3:3358` haptic touchpad `libinput` quirk & `CONFIG_HID_HAPTIC`, `nvidia-persistenced` / `systemd-backlight` ordering cycle, mic capture gain), and root-cause handoff notes for remaining open items (`NVDA8100` USB4 platform NHI, `MSFW1111`/`SCP0` sensor hub, ISP8 cameras, ACPI thermal quirks).
+6. **[docs/ubuntu-desktop-scout-findings.md](docs/ubuntu-desktop-scout-findings.md)** — Live Ubuntu 26.04 Desktop hardware audit, closed desktop fixes (Elan `04F3:3358` haptic touchpad `libinput` quirk & `CONFIG_HID_HAPTIC`, `nvidia-persistenced` / `systemd-backlight` ordering cycle, mic capture gain), and follow-up patches (`NVDA8100` USB4 platform NHI, `045e:0c97` SAM HID UCSI, `MSFW1111`/`SCP0` sensor hub, ACPI `PSYS`/`PSOC` thermal filter).
+7. **[docs/cross-machine-repro-audit.md](docs/cross-machine-repro-audit.md)** — Root-cause audit of cross-machine reproduction issues on `b88c1d0` (why SoundWire audio was silent without MT8901 AFE crossbar UCM2 + `0024` `rt1320` regcache sync + `SND_HDA_ACPI`, why desktop stutter occurred without GB20B `power/control=on` + CPPC full-range unlock + `0030` lock-free NVKMS DRM events + `UDMABUF`/Wayland EGL + `loglevel=4`, and all peripheral fixes integrated).
 
 ---
 
@@ -91,6 +92,6 @@ Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, 
 
 | Directory | Contents | Index |
 | --- | --- | --- |
-| `linux-release/` | **Reproducible Linux ARM64 release package**: 23 kernel & `nvidia-open` patch files (`0001`–`0023`), `slu_n1x_carveout.c`, WSL2 builder, raw GPT flasher, ESP/GRUB installer, and automated bring-up + S4 hibernation test suite | [linux-release/README.md](linux-release/README.md) |
+| `linux-release/` | **Reproducible Linux ARM64 release package**: 33 kernel & `nvidia-open` patch files (`0001`–`0033`), `slu_n1x_carveout.c`, Ubuntu Desktop & headless WSL2 builders, raw GPT flasher, in-place incremental partition updater, ESP/GRUB installer, and automated bring-up + S4 hibernation test suite | [linux-release/README.md](linux-release/README.md) |
 | `docs/` | Linux ARM64 bring-up, subsystem architecture, and sleep/hibernation root-cause guides | See links above |
 | `hardware/acpi/` | Platform ACPI table metadata index (`DSDT`, 6 `SSDT`s, `FACP`, `FACS`, `XSDT`, `MCFG`, `APIC`, `PPTT`, `GTDT`, `IORT`, `CSRT`, `DBG2`, `SPCR`, `SDEV`, `TPM2`, `RMEM`, `FPDT`, `BGRT`, `RGRT`, `MISC`) | [acpi-tables.json](hardware/acpi/acpi-tables.json) · [static-tables.json](hardware/acpi/static-tables.json) |

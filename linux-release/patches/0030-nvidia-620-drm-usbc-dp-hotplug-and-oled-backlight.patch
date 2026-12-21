@@ -1,0 +1,502 @@
+From: Surface Laptop Ultra N1X Bring-Up
+Subject: [PATCH] nvidia-open 620.73.04: USB-C DisplayPort connector type, lock-free hotplug events, and eDP 1.5 OLED AUX backlight
+
+- Report USB-C DisplayPort connectors as DRM_MODE_CONNECTOR_DisplayPort instead
+  of DRM_MODE_CONNECTOR_Unknown so systemd-logind and Wayland compositors handle
+  external USB-C monitors and docked lid-close properly.
+- Publish content-protection and topology display events from the worker without
+  acquiring DRM mode_config.mutex on the NVKMS event thread, preventing flip
+  event timeouts during hotplug.
+- Support VESA eDP 1.5 DPCD target-luminance AUX brightness control on internal
+  OLED panels without a PWM pin while leaving PWM/legacy panels untouched.
+---
+diff --git a/nvidia-drm/nvidia-drm-connector.c b/nvidia-drm/nvidia-drm-connector.c
+--- a/nvidia-drm/nvidia-drm-connector.c
++++ b/nvidia-drm/nvidia-drm-connector.c
+@@ -934,6 +934,7 @@
+ #ifdef NV_DRM_SUPPORT_CONTENT_PROTECTION_PROPERTY
+     /* attach content protection properties */
+     if ((nv_connector->type == NVKMS_CONNECTOR_TYPE_DP) ||
++        (nv_connector->type == NVKMS_CONNECTOR_TYPE_USBC) ||
+         (nv_connector->type == NVKMS_CONNECTOR_TYPE_HDMI)) {
+         ret = drm_connector_attach_content_protection_property(&nv_connector->base, true);
+         if (ret != 0) {
+@@ -983,7 +984,8 @@
+                                        nv_dev->nv_connector_allm_mode_property,
+                                        NV_DRM_ALLM_MODE_DISABLED);
+         }
+-    } else if (nv_connector->type == NVKMS_CONNECTOR_TYPE_DP) {
++    } else if ((nv_connector->type == NVKMS_CONNECTOR_TYPE_DP) ||
++               (nv_connector->type == NVKMS_CONNECTOR_TYPE_USBC)) {
+ #if defined(NV_DRM_MODE_CREATE_DP_COLORSPACE_PROPERTY_HAS_SUPPORTED_COLORSPACES_ARG)
+         if (drm_mode_create_dp_colorspace_property(
+                 &nv_connector->base,
+diff --git a/nvidia-drm/nvidia-drm-utils.c b/nvidia-drm/nvidia-drm-utils.c
+--- a/nvidia-drm/nvidia-drm-utils.c
++++ b/nvidia-drm/nvidia-drm-utils.c
+@@ -99,6 +99,9 @@
+             return DRM_MODE_CONNECTOR_DSI;
+         case NVKMS_CONNECTOR_TYPE_DP_SERIALIZER:
+             return DRM_MODE_CONNECTOR_DisplayPort;
++        /* USB-C connectors carry DisplayPort (alt mode or a USB4 tunnel). */
++        case NVKMS_CONNECTOR_TYPE_USBC:
++            return DRM_MODE_CONNECTOR_DisplayPort;
+     }
+ }
+ 
+-- 
+2.56.0
+
+
+diff --git a/nvidia-drm/nvidia-drm-connector.c b/nvidia-drm/nvidia-drm-connector.c
+index e5391930aa..e685ce94f7 100644
+--- a/nvidia-drm/nvidia-drm-connector.c
++++ b/nvidia-drm/nvidia-drm-connector.c
+@@ -1111,8 +1111,9 @@ bool nv_drm_connector_revoke_permissions(struct drm_device *dev,
+ }
+ 
+ /*
+- * The caller must hold dev->mode_config.mutex (for nv_connector->cp) and
+- * dev->mode_config.connection_mutex (for calling drm_hdcp_update_content_protection).
++ * The caller must hold nv_drm_device::cp_lock (for nv_connector->cp) and
++ * dev->mode_config.connection_mutex (for calling
++ * drm_hdcp_update_content_protection).
+  */
+ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_connector)
+ {
+@@ -1125,7 +1126,7 @@ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_conn
+     bool update_cp = false;
+     unsigned int cp_val;
+ 
+-    WARN_ON(!mutex_is_locked(&dev->mode_config.mutex));
++    lockdep_assert_held(&to_nv_device(dev)->cp_lock);
+     WARN_ON(!drm_modeset_is_locked(&dev->mode_config.connection_mutex));
+ 
+     state = connector->state;
+@@ -1160,6 +1161,11 @@ void nv_drm_connector_update_content_protection(struct nv_drm_connector *nv_conn
+ #endif
+ }
+ 
++/*
++ * The caller must hold dev->mode_config.connection_mutex (as does
++ * content_protection_event_work, the only caller).  The topology blob is
++ * owned by the connector and is not atomic state.
++ */
+ int nv_drm_connector_update_topology_property(struct nv_drm_connector *nv_connector,
+                                               const void *topology)
+ {
+@@ -1169,6 +1175,8 @@ int nv_drm_connector_update_topology_property(struct nv_drm_connector *nv_connec
+     struct nv_drm_device *nv_dev = to_nv_device(dev);
+     int ret;
+ 
++    WARN_ON(!drm_modeset_is_locked(&dev->mode_config.connection_mutex));
++
+     ret = drm_property_replace_global_blob(dev,
+                                             &nv_connector->hdcp_topology_blob,
+                                             NVKMS_HDCP_TOPOLOGY_SIZE,
+diff --git a/nvidia-drm/nvidia-drm-connector.h b/nvidia-drm/nvidia-drm-connector.h
+index 8a0e27ce16..d357008bb4 100644
+--- a/nvidia-drm/nvidia-drm-connector.h
++++ b/nvidia-drm/nvidia-drm-connector.h
+@@ -64,6 +64,13 @@ struct nv_drm_connector {
+      */
+     struct drm_property_blob *hdcp_topology_blob;
+ 
++    /*
++     * The most recent HDCP topology, recorded by the NVKMS event thread and
++     * published to the topology property by content_protection_event_work.
++     */
++    NvU8 cp_topology[NVKMS_HDCP_TOPOLOGY_SIZE];
++    bool cp_topology_pending;
++
+     atomic_t connection_status_dirty;
+ 
+     /**
+diff --git a/nvidia-drm/nvidia-drm-drv.c b/nvidia-drm/nvidia-drm-drv.c
+index 486731eabe..176b912ee6 100644
+--- a/nvidia-drm/nvidia-drm-drv.c
++++ b/nvidia-drm/nvidia-drm-drv.c
+@@ -814,13 +814,34 @@ static void nv_drm_handle_content_protection_event_work(struct work_struct *work
+     struct drm_connector *connector;
+     struct drm_connector_list_iter conn_iter;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
++    /*
++     * The NVKMS event thread only records display events; publishing them
++     * requires DRM locks and happens here.  connection_mutex is taken first
++     * and cp_lock second, matching the atomic commit path, which holds
++     * connection_mutex and takes cp_lock around the content protection
++     * update.
++     *
++     * Do not take mode_config.mutex here.  A blocking atomic commit can hold
++     * connection_mutex while it waits for the flip event that only the
++     * NVKMS event thread delivers, and that thread takes cp_lock in the
++     * display event handlers.  Taking mode_config.mutex in this work item
++     * would let the commit wait for an event thread that is itself waiting
++     * for this work item.
++     */
+     drm_modeset_lock(&dev->mode_config.connection_mutex, NULL);
++    mutex_lock(&nv_dev->cp_lock);
+ 
+     drm_connector_list_iter_begin(dev, &conn_iter);
+ 
+     drm_for_each_connector_iter(connector, &conn_iter) {
+         struct nv_drm_connector *nv_connector = to_nv_connector(connector);
++
++        if (nv_connector->cp_topology_pending) {
++            nv_connector->cp_topology_pending = false;
++            nv_drm_connector_update_topology_property(nv_connector,
++                                                      nv_connector->cp_topology);
++        }
++
+         if (nv_connector->cp_event_pending) {
+             nv_connector->cp_event_pending = false;
+             nv_drm_connector_update_content_protection(nv_connector);
+@@ -829,8 +850,8 @@ static void nv_drm_handle_content_protection_event_work(struct work_struct *work
+ 
+     drm_connector_list_iter_end(&conn_iter);
+ 
++    mutex_unlock(&nv_dev->cp_lock);
+     drm_modeset_unlock(&dev->mode_config.connection_mutex);
+-    mutex_unlock(&dev->mode_config.mutex);
+ }
+ 
+ static int nv_drm_dev_load(struct drm_device *dev)
+@@ -2200,6 +2221,7 @@ void nv_drm_register_drm_device(const struct NvKmsKapiGpuInfo *gpu_info)
+     nv_dev->gpu_mig_device = gpu_info->migDevice;
+ 
+     mutex_init(&nv_dev->lock);
++    mutex_init(&nv_dev->cp_lock);
+ 
+     /* Allocate DRM device */
+ 
+diff --git a/nvidia-drm/nvidia-drm-encoder.c b/nvidia-drm/nvidia-drm-encoder.c
+index e3ff2ca4c7..861516429c 100644
+--- a/nvidia-drm/nvidia-drm-encoder.c
++++ b/nvidia-drm/nvidia-drm-encoder.c
+@@ -261,6 +261,15 @@ nv_drm_add_encoder(struct drm_device *dev, NvKmsKapiDisplay hDisplay)
+     return ret != 0 ? ERR_PTR(ret) : encoder;
+ }
+ 
++/*
++ * The display event handlers below run on the NVKMS event thread, which is
++ * also the only thread that delivers flip events.  They must not wait for a
++ * DRM lock: a blocking atomic commit can hold a modeset lock while it waits
++ * for a flip event from this thread.  Encoders are added at device load,
++ * from this thread for a dynamic (MST) display, and removed at unload after
++ * event handling has been disabled; all of those paths hold nv_dev->lock,
++ * which nv_drm_event_callback() holds while calling these handlers.
++ */
+ static inline struct nv_drm_encoder*
+ get_nv_encoder_from_nvkms_display(struct drm_device *dev,
+                                   NvKmsKapiDisplay hDisplay)
+@@ -284,12 +293,8 @@ void nv_drm_handle_display_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+-
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+ 
+-    mutex_unlock(&dev->mode_config.mutex);
+-
+     if (nv_encoder == NULL) {
+         return;
+     }
+@@ -306,20 +311,20 @@ void nv_drm_handle_display_cp_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+     if (nv_encoder == NULL) {
+-        mutex_unlock(&dev->mode_config.mutex);
+         return;
+     }
+ 
+     /*
+-     * Defer the DRM content protection update to a workqueue so that it
+-     * doesn't block flip events while waiting for dev->mode_config.connection_mutex.
++     * Record the new state; content_protection_event_work publishes it under
++     * connection_mutex and cp_lock.  Take only cp_lock here and never a DRM
++     * lock, so that this thread stays free to deliver flip events.
+      */
++    mutex_lock(&nv_dev->cp_lock);
+     nv_encoder->nv_connector->cp = cp;
+     nv_encoder->nv_connector->cp_event_pending = true;
+-    mutex_unlock(&dev->mode_config.mutex);
++    mutex_unlock(&nv_dev->cp_lock);
+     schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
+ }
+ 
+@@ -330,17 +335,22 @@ void nv_drm_handle_display_cp_topology_change(struct nv_drm_device *nv_dev,
+     struct drm_device *dev = nv_dev->dev;
+     struct nv_drm_encoder *nv_encoder = NULL;
+ 
+-    mutex_lock(&dev->mode_config.mutex);
+-
+     nv_encoder = get_nv_encoder_from_nvkms_display(dev, hDisplay);
+     if (nv_encoder == NULL) {
+         NV_DRM_DEV_LOG_ERR(nv_dev, "Encoder not found for display %d", hDisplay);
+-        goto out;
++        return;
+     }
+-    nv_drm_connector_update_topology_property(nv_encoder->nv_connector, topology);
+ 
+-out:
+-    mutex_unlock(&dev->mode_config.mutex);
++    /*
++     * Updating the property needs connection_mutex, so record the topology
++     * and let content_protection_event_work publish it.
++     */
++    mutex_lock(&nv_dev->cp_lock);
++    memcpy(nv_encoder->nv_connector->cp_topology, topology,
++           NVKMS_HDCP_TOPOLOGY_SIZE);
++    nv_encoder->nv_connector->cp_topology_pending = true;
++    mutex_unlock(&nv_dev->cp_lock);
++    schedule_delayed_work(&nv_dev->content_protection_event_work, 0);
+ }
+ 
+ void nv_drm_handle_dynamic_display_connected(struct nv_drm_device *nv_dev,
+diff --git a/nvidia-drm/nvidia-drm-modeset.c b/nvidia-drm/nvidia-drm-modeset.c
+index 5697b7be05..5a64a4acb9 100644
+--- a/nvidia-drm/nvidia-drm-modeset.c
++++ b/nvidia-drm/nvidia-drm-modeset.c
+@@ -518,7 +518,14 @@ nv_drm_atomic_apply_modeset_config(struct drm_device *dev,
+ 
+         for_each_new_connector_in_state(state, connector, connector_state, j) {
+             if (connector->state->content_protection == DRM_MODE_CONTENT_PROTECTION_DESIRED) {
++                /*
++                 * The commit already holds connection_mutex; cp_lock keeps
++                 * the content protection state consistent with the event
++                 * thread and content_protection_event_work.
++                 */
++                mutex_lock(&nv_dev->cp_lock);
+                 nv_drm_connector_update_content_protection(to_nv_connector(connector));
++                mutex_unlock(&nv_dev->cp_lock);
+             }
+         }
+     }
+diff --git a/nvidia-drm/nvidia-drm-priv.h b/nvidia-drm/nvidia-drm-priv.h
+index 6120401799..7b0c8da7bb 100644
+--- a/nvidia-drm/nvidia-drm-priv.h
++++ b/nvidia-drm/nvidia-drm-priv.h
+@@ -154,6 +154,23 @@ struct nv_drm_device {
+ 
+     struct delayed_work hotplug_event_work;
+     struct delayed_work content_protection_event_work;
++
++    /**
++     * @cp_lock:
++     *
++     * Protects the content protection fields of every nv_drm_connector
++     * (cp, cp_event_pending, cp_topology and cp_topology_pending).
++     *
++     * The NVKMS event thread records these fields and then queues
++     * content_protection_event_work, which publishes them.  The event thread
++     * must never wait for a DRM lock, because a blocking atomic commit can
++     * hold one while waiting for a flip event that only this thread delivers.
++     *
++     * Lock order: dev->mode_config.connection_mutex before cp_lock.  cp_lock
++     * is never held while waiting for a DRM lock.
++     */
++    struct mutex cp_lock;
++
+     atomic_t enable_event_handling;
+ 
+     /**
+
+--- a/nvidia-modeset/nvidia-modeset-linux.c
++++ b/nvidia-modeset/nvidia-modeset-linux.c
+@@ -1287,6 +1287,171 @@
+  * Implementation of sysfs interface to control backlight
+  *************************************************************************/
+ 
++
++/*
++ * VESA eDP 1.5 DPCD target-luminance backlight control for internal OLED panels
++ * that omit a PWM input pin and expect target luminance in millinits over AUX.
++ * Panels with PWM or legacy backlight registers are left untouched.
++ */
++extern NvU32 nvEvoGlobal;
++extern NvU32 nvRmApiControl(NvU32 hClient, NvU32 hObject, NvU32 cmd,
++                            void *pParams, NvU32 paramsSize);
++
++#define SLU_NV0073_CTRL_CMD_DP_AUXCH_CTRL       0x00731341U
++#define SLU_NV0073_DP_AUXCH_CMD_AUX_WRITE       0x00000008U
++#define SLU_NV0073_DP_AUXCH_CMD_AUX_READ        0x00000009U
++
++#define SLU_EDP_DPCD_REV                        0x00700U
++#define SLU_EDP_15                              0x06U
++#define SLU_EDP_GENERAL_CAP_1                   0x00701U
++#define SLU_EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP   (1U << 0)
++#define SLU_EDP_BACKLIGHT_ADJUSTMENT_CAP        0x00702U
++#define SLU_EDP_BACKLIGHT_PWM_PIN_CAP           (1U << 0)
++#define SLU_EDP_BACKLIGHT_AUX_SET_CAP           (1U << 1)
++#define SLU_EDP_GENERAL_CAP_2                   0x00703U
++#define SLU_EDP_PANEL_LUMINANCE_CONTROL_CAP     (1U << 4)
++#define SLU_EDP_BACKLIGHT_MODE_SET_REG          0x00721U
++#define SLU_EDP_BACKLIGHT_MODE_PWM              0x00U
++#define SLU_EDP_BACKLIGHT_MODE_DPCD             0x02U
++#define SLU_EDP_PANEL_LUMINANCE_CONTROL_ENABLE  (1U << 7)
++#define SLU_EDP_PANEL_TARGET_LUMINANCE_VAL      0x00734U
++#define SLU_EDP_LUMINANCE_MIN_NITS              20U
++#define SLU_EDP_LUMINANCE_MAX_NITS              400U
++#define SLU_EDP_LUMINANCE_RANGE_NITS \
++    (SLU_EDP_LUMINANCE_MAX_NITS - SLU_EDP_LUMINANCE_MIN_NITS)
++
++struct slu_nv0073_dp_auxch_params {
++    NvU32  subDeviceInstance;
++    NvU32  displayId;
++    NvBool bAddrOnly;
++    NvU32  cmd;
++    NvU32  addr;
++    NvU8   data[16];
++    NvU32  size;
++    NvU32  replyType;
++    NvU32  retryTimeMs;
++};
++
++static NvBool slu_nvkms_get_disp_common_handle(void *drv_priv, NvU32 *hDispCommon)
++{
++    void *pDevEvo;
++
++    if (drv_priv == NULL || nvEvoGlobal == 0)
++        return NV_FALSE;
++    pDevEvo = *(void **)((char *)drv_priv + 8);
++    if (pDevEvo == NULL)
++        return NV_FALSE;
++    *hDispCommon = *(NvU32 *)((char *)pDevEvo + 3020);
++    return (*hDispCommon != 0) ? NV_TRUE : NV_FALSE;
++}
++
++static NvBool slu_nvkms_dpcd_read8(NvU32 hDispCommon, NvU32 display_id,
++                                   NvU32 addr, NvU8 *val)
++{
++    struct slu_nv0073_dp_auxch_params p = { 0 };
++
++    p.displayId = display_id;
++    p.cmd = SLU_NV0073_DP_AUXCH_CMD_AUX_READ;
++    p.addr = addr;
++    p.size = 0; /* 0-based count => 1 byte */
++    if (nvRmApiControl(nvEvoGlobal, hDispCommon,
++                       SLU_NV0073_CTRL_CMD_DP_AUXCH_CTRL,
++                       &p, sizeof(p)) != 0 || p.size != 1U)
++        return NV_FALSE;
++    *val = p.data[0];
++    return NV_TRUE;
++}
++
++static NvBool slu_nvkms_dpcd_write8(NvU32 hDispCommon, NvU32 display_id,
++                                    NvU32 addr, NvU8 val)
++{
++    struct slu_nv0073_dp_auxch_params p = { 0 };
++
++    p.displayId = display_id;
++    p.cmd = SLU_NV0073_DP_AUXCH_CMD_AUX_WRITE;
++    p.addr = addr;
++    p.data[0] = val;
++    p.size = 0; /* 0-based count => 1 byte */
++    return (nvRmApiControl(nvEvoGlobal, hDispCommon,
++                           SLU_NV0073_CTRL_CMD_DP_AUXCH_CTRL,
++                           &p, sizeof(p)) == 0) ? NV_TRUE : NV_FALSE;
++}
++
++static NvBool slu_nvkms_check_edp15_luminance(void *drv_priv, NvU32 display_id,
++                                              NvU32 *hDispCommon, NvU8 *cap2)
++{
++    NvU8 rev = 0, cap1 = 0, gcap2 = 0;
++
++    if (!slu_nvkms_get_disp_common_handle(drv_priv, hDispCommon))
++        return NV_FALSE;
++    if (!slu_nvkms_dpcd_read8(*hDispCommon, display_id, SLU_EDP_DPCD_REV, &rev) ||
++        !slu_nvkms_dpcd_read8(*hDispCommon, display_id, SLU_EDP_GENERAL_CAP_1, &cap1) ||
++        !slu_nvkms_dpcd_read8(*hDispCommon, display_id, SLU_EDP_BACKLIGHT_ADJUSTMENT_CAP, cap2) ||
++        !slu_nvkms_dpcd_read8(*hDispCommon, display_id, SLU_EDP_GENERAL_CAP_2, &gcap2))
++        return NV_FALSE;
++    if (rev < SLU_EDP_15 ||
++        !(cap1 & SLU_EDP_TCON_BACKLIGHT_ADJUSTMENT_CAP) ||
++        (*cap2 & SLU_EDP_BACKLIGHT_PWM_PIN_CAP) ||
++        !(gcap2 & SLU_EDP_PANEL_LUMINANCE_CONTROL_CAP))
++        return NV_FALSE;
++    return NV_TRUE;
++}
++
++static NvBool slu_nvkms_set_edp15_luminance(NvU32 display_id, void *drv_priv,
++                                            NvU32 brightness)
++{
++    NvU32 hDispCommon = 0, millinits, i;
++    NvU8 cap2 = 0, mode;
++
++    if (!slu_nvkms_check_edp15_luminance(drv_priv, display_id, &hDispCommon, &cap2))
++        return NV_FALSE;
++    if (brightness > 100U)
++        brightness = 100U;
++    mode = (cap2 & SLU_EDP_BACKLIGHT_AUX_SET_CAP) ?
++           SLU_EDP_BACKLIGHT_MODE_DPCD : SLU_EDP_BACKLIGHT_MODE_PWM;
++    millinits = 1000U * (SLU_EDP_LUMINANCE_MIN_NITS +
++                         (brightness * SLU_EDP_LUMINANCE_RANGE_NITS) / 100U);
++    if (!slu_nvkms_dpcd_write8(hDispCommon, display_id,
++                               SLU_EDP_BACKLIGHT_MODE_SET_REG,
++                               mode | SLU_EDP_PANEL_LUMINANCE_CONTROL_ENABLE))
++        return NV_FALSE;
++    for (i = 0; i < 3U; i++) {
++        if (!slu_nvkms_dpcd_write8(hDispCommon, display_id,
++                                   SLU_EDP_PANEL_TARGET_LUMINANCE_VAL + i,
++                                   (NvU8)((millinits >> (8U * i)) & 0xffU)))
++            return NV_FALSE;
++    }
++    return NV_TRUE;
++}
++
++static NvBool slu_nvkms_get_edp15_luminance(NvU32 display_id, void *drv_priv,
++                                            NvU32 *brightness)
++{
++    NvU32 hDispCommon = 0, nits, i;
++    NvU8 cap2 = 0, mode = 0, b[3] = { 0 };
++
++    if (!slu_nvkms_check_edp15_luminance(drv_priv, display_id, &hDispCommon, &cap2))
++        return NV_FALSE;
++    if (!slu_nvkms_dpcd_read8(hDispCommon, display_id,
++                              SLU_EDP_BACKLIGHT_MODE_SET_REG, &mode) ||
++        !(mode & SLU_EDP_PANEL_LUMINANCE_CONTROL_ENABLE))
++        return NV_FALSE;
++    for (i = 0; i < 3U; i++) {
++        if (!slu_nvkms_dpcd_read8(hDispCommon, display_id,
++                                  SLU_EDP_PANEL_TARGET_LUMINANCE_VAL + i, &b[i]))
++            return NV_FALSE;
++    }
++    nits = ((NvU32)b[0] | ((NvU32)b[1] << 8) | ((NvU32)b[2] << 16)) / 1000U;
++    if (nits < SLU_EDP_LUMINANCE_MIN_NITS)
++        nits = SLU_EDP_LUMINANCE_MIN_NITS;
++    if (nits > SLU_EDP_LUMINANCE_MAX_NITS)
++        nits = SLU_EDP_LUMINANCE_MAX_NITS;
++    *brightness = ((nits - SLU_EDP_LUMINANCE_MIN_NITS) * 100U +
++                   SLU_EDP_LUMINANCE_RANGE_NITS / 2U) /
++                  SLU_EDP_LUMINANCE_RANGE_NITS;
++    return NV_TRUE;
++}
++
+ struct nvkms_backlight_device {
+     NvU32 gpu_id;
+     NvU32 display_id;
+@@ -1310,6 +1475,9 @@
+ 
+     status = nvKmsSetBacklight(nvkms_bd->display_id, nvkms_bd->drv_priv,
+                                bd->props.brightness);
++    if (slu_nvkms_set_edp15_luminance(nvkms_bd->display_id, nvkms_bd->drv_priv,
++                                      bd->props.brightness))
++        status = NV_TRUE;
+ 
+     up(&nvkms_lock);
+ 
+@@ -1331,6 +1499,9 @@
+ 
+     status = nvKmsGetBacklight(nvkms_bd->display_id, nvkms_bd->drv_priv,
+                                &brightness);
++    if (slu_nvkms_get_edp15_luminance(nvkms_bd->display_id, nvkms_bd->drv_priv,
++                                      &brightness))
++        status = NV_TRUE;
+ 
+     up(&nvkms_lock);
+ 

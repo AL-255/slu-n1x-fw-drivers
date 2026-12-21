@@ -25,15 +25,19 @@ Validated directly on real hardware (`Microsoft Surface Laptop Ultra`, UEFI `8.5
 
 ---
 
-## 2. Package Layout & Complete Patch Manifest (`patches/0001`–`0023`)
+## 2. Package Layout & Complete Patch Manifest (`patches/0001`–`0033`)
 
-All 21 active kernel patches (`0001`–`0010`, `0012`–`0016`, `0018`–`0023`) and NVIDIA patch `0017` are verified to apply with **`patch -p1 --fuzz=0`** against clean upstream `NV-Kernels` (`26.04_linux-nvidia-bos`) and `/usr/src/nvidia-620.73.04`.
+All 30 active kernel patches (`0001`–`0010`, `0012`–`0016`, `0018`–`0029`, `0031`–`0033`) and both NVIDIA patches (`0017`, `0030`) are verified to apply with **`patch -p1 --fuzz=0`** against clean upstream `NV-Kernels` (`26.04_linux-nvidia-bos`) and `/usr/src/nvidia-620.73.04`.
 
 ```text
 linux-release/
 ├── README.md                          # This complete reproducible guide
-├── build-in-wsl.sh                    # End-to-end WSL2 ARM64 builder (kernel + carveout + nvidia-open + ext4 + GRUB)
-├── flash-rootfs-to-partition5.ps1     # Safe Windows raw partition flasher (verifies GPT Linux GUID + ext4 superblock)
+├── build-ubuntu-desktop-in-wsl.sh     # Full Ubuntu 26.04 GNOME Wayland Desktop WSL2 ARM64 builder
+├── deploy-ubuntu-and-grub.ps1         # Combined elevated raw GPT rootfs flasher + ESP/UEFI GRUB installer
+├── update-partition-incremental.ps1   # Safe in-place NBD incremental kernel/module/initramfs updater (preserves user files)
+├── update-partition-incremental-wsl.py
+├── build-in-wsl.sh                    # Headless/autotest WSL2 ARM64 builder (kernel + carveout + nvidia-open + ext4 + GRUB)
+├── flash-rootfs-to-partition5.ps1     # Initial raw partition flasher (verifies GPT Linux GUID + ext4 superblock)
 ├── install-esp-and-bootnext.ps1       # Copies GRUB/kernel/initrd to ESP & sets one-shot UEFI bootsequence
 ├── modules/
 │   ├── slu_n1x_carveout.c             # Dynamic ACPI IORT RMR ZONE_DEVICE (MEMORY_DEVICE_PRIVATE) memmap module
@@ -41,7 +45,7 @@ linux-release/
 ├── autotest/
 │   ├── slu-n1x-autotest.sh            # Automated bring-up test (Base/SAM/Audio -> NVIDIA -> S4 Stage 3a & Real Cold-Boot Stage 3b)
 │   └── slu-n1x-autotest.service
-└── patches/                           # 23 kernel + NVIDIA open module patch files (22 active, all verified zero-fuzz)
+└── patches/                           # 33 kernel + NVIDIA open module patch files (32 active, all verified zero-fuzz)
 ```
 
 ### Kernel Patches (applied to `NVIDIA/NV-Kernels` branch `26.04_linux-nvidia-bos`)
@@ -67,12 +71,22 @@ linux-release/
 | `0021` | `drivers/irqchip/irq-gic-v3.c`, `drivers/irqchip/irq-gic-v3-its.c` | **Critical GICv4.1 / PCI MSI-X S4 fix**: registers syscore `.suspend`/`.resume` callbacks to reprogram GICv3 distributor, boot-CPU redistributor (`LPI` `PENDBASE`/`PROPBASE`), and GICv4.1 ITS `CBASER`/`CWRITER`/`BASER` tables + flush `INVALL` across S4 restore so NVMe/GPU/Wi-Fi MSI-X interrupts fire after `swsusp_arch_resume()` |
 | `0022` | `drivers/usb/host/xhci-mtk-v2.c`, `drivers/usb/host/xhci-plat.c` | **Critical MT8901 xHCI S4 fix**: wakes IPPC (`usb3_ippc_exit_lps` clearing `ip-sleep` clock gating) before xHCI `restore`/`thaw` (`-110 -ETIMEDOUT` fix) and routes `.poweroff` properly during S4 hibernation |
 | `0023` | `kernel/power/snapshot.c` | **Critical ARM64 S4 cache-coherency fix**: cleans and invalidates every restored hibernation image page (not only executable pages) to the ARM64 Point of Coherency (`dcache_clean_inval_poc`) so non-coherent DMA engines and GSP-RM RISC-V never read stale DRAM lines |
+| `0024` | `sound/soc/codecs/rt1320-sdw.c`, `sound/soc/mediatek/mt8901/mt8901-sdw.c` | Syncs `RT1320` SoundWire amplifier register cache on attach and populates the MT8901 ASoC card subsystem ID from ACPI `_SUB` |
+| `0025` | `drivers/acpi/thermal.c` | Skips `PSYS` and `PSOC` power-telemetry ACPI zones on `Microsoft Surface Laptop Ultra` so only real temperature zones register |
+| `0026` | `drivers/platform/surface/*` | Fixes Surface SAM `platform_profile` tracking (`power-profiles-daemon`), AC unplug events, `0 K` unpopulated thermal channels, and battery `charge_control_end_threshold` |
+| `0027` | `drivers/hid/hid-input.c`, `drivers/hid/hid-microsoft.c` | Exposes `microsoft::kbd_backlight` LED control (`045E:0CC7`) for UPower/GNOME and maps Call Mute Toggle (`0x00e1`) to `KEY_MICMUTE` |
+| `0028` | `drivers/hid/spi-hid/*`, `include/linux/hid*.h` | Adds `BUS_SPI` and `spi-hid` / `spi-hid-acpi` (`PNP0C51` / `MSFW1111`), directly evaluates `\_SB_.SENH._RST` on the ACPI companion handle, and unmasks edge-triggered EINT `190` prior to reset deassertion |
+| `0029` | `drivers/pci/*`, `drivers/iommu/iommu.c`, `drivers/usb/typec/ucsi/ucsi.c` | Hotplug bridge bus-number reservation, ACPI USB4 tunneled PCIe removable marking, untrusted IOMMU domain isolation on external-facing ports, and UCSI early-init/resume retry hardening |
+| `0031` | `drivers/thunderbolt/*`, `drivers/soc/mediatek/power_wrap/power_wrap.c`, `include/linux/thunderbolt.h`, `include/linux/soc/mediatek/mtk-pwrap.h` | Adds `thunderbolt_platform.ko` (`ACPI0015` / `NVDA8100`) for NVIDIA N1X USB4 host routers, keeps SSPM USB4 resources powered by default on N1X laptops, reports SMMU DMA protection, holds tunneled Root Ports (`10de:22cf`) in `D0` during active PCIe tunnels, and preserves active tunnels across `s2idle` |
+| `0032` | `drivers/usb/typec/ucsi/*` | Adds `ucsi_surface_hid.ko` (`045e:0c97`, 49-byte HID Report `0x32`) for Surface SAM Type-C UCSI port status and notifications |
+| `0033` | `drivers/soc/mediatek/*` | Adds `mtk-scp-acpi` (`NVDA8200` `\_SB_.SCP0`) at `subsys_initcall` to service outbound SCP mailbox interrupts, perform non-exclusive IPC wake/sleep handshakes, and forward optional EFI sensor calibration variables |
 
 ### Out-of-Tree NVIDIA Open Module Patch (`nvidia-kernel-source-620-open` `620.73.04`)
 
 | Patch | File(s) | Purpose |
 | --- | --- | --- |
 | `0017` | `nvidia/nv.c`, `nvidia/nv-pci.c`, `nvidia/os-mlock.c` | Complete Blackwell Zero-FB `GB20B` (`0x2E03`/`0x2E06`/`0x2E12`/`0x2E13`) PM & S4 support: (1) bypasses `is_pm_unsupported` (`0x56`, `#1577`); (2) handles `PM_RESTORE_PREPARE`/`PM_POST_RESTORE` (`#1343`), balances `suspend_count` (`#1464`), and prevents `nv_pci_shutdown()` deadlock (`#1579`); (3) routes warm-DRAM transitions (`s2idle`, `disk=suspend` Hybrid Sleep, `disk=test_resume`) through `NV_PM_ACTION_STANDBY` (`bootMode = 3 / SR_WITH_WPR_IN_SYSMEM`) with ARM64 PoC cache flush (`dcache_clean_inval_poc`); (4) implements **`nv_gb20b_cold_s4_park()` / `nv_gb20b_cold_s4_unpark()`** for cold-reset S4 (`disk=reboot`, `disk=shutdown`, `disk=platform`), cleanly parking DRM/NVKMS + `RmShutdownAdapter` (clearing stale `msix_entries`) before snapshot, saving/restoring PCI Vendor-Specific Capability `[9c]` (`0xa0..0xac`, preserving `0xa0 = 0x80100000`), and cold-bootstrapping GSP-RM (`bootMode = 0`) + `nvidia_modeset_probe()` on Surface UEFI's freshly carved WPR2 after restore. |
+| `0030` | `nvidia-drm/*` | Defers USB-C/DisplayPort hotplug connector changes cleanly and preserves eDP backlight brightness across modesets on `nvidia-open 620.73.04`. |
 
 ---
 
