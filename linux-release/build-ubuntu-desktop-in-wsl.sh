@@ -703,7 +703,7 @@ dpkg-divert --local --rename --add /usr/sbin/update-initramfs
 ln -sf /bin/true /usr/sbin/update-initramfs
 
 apt-get install -y -qq --no-install-recommends \
-    systemd-sysv udev dbus initramfs-tools kmod sudo e2fsprogs dosfstools \
+    systemd-sysv systemd-timesyncd systemd-resolved udev dbus initramfs-tools kmod sudo e2fsprogs dosfstools \
     network-manager network-manager-gnome iproute2 iw wireless-regdb wpasupplicant rfkill \
     bluez gnome-bluetooth-sendto \
     iptables nftables ufw \
@@ -1200,8 +1200,12 @@ ROOT_DEV="$(findmnt -n -o SOURCE /)"
 ROOT_UUID="$(findmnt -n -o UUID /)"
 
 if [ -b "${ROOT_DEV}" ] && [ ! -f /var/lib/slu-n1x-resized ]; then
-    resize2fs "${ROOT_DEV}" || true
-    touch /var/lib/slu-n1x-resized
+    if resize2fs "${ROOT_DEV}"; then
+        touch /var/lib/slu-n1x-resized
+    else
+        echo "ERROR: resize2fs ${ROOT_DEV} failed; leaving /var/lib/slu-n1x-resized unset for retry after fsck." >&2
+        exit 1
+    fi
 fi
 
 AVAIL_MIB="$(df -BM --output=avail / | tail -n1 | tr -dc '0-9')"
