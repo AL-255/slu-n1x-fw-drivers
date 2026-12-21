@@ -7,7 +7,8 @@ import json
 import shutil
 import subprocess
 import sys
-from typing import Any
+import threading
+from typing import Any, Callable
 
 import gi
 
@@ -33,7 +34,6 @@ from .config import (
     VALID_PROFILES,
 )
 from .curve_editor import CurveEditorWidget, SparklineWidget
-from .hardware import SurfaceHardware
 
 APP_CSS = """
 .kpi-card {
@@ -113,51 +113,73 @@ class SurfaceWindow(Adw.ApplicationWindow):
         self.set_size_request(760, 560)
 
         self.proxy: Gio.DBusProxy | None = None
-        self.fallback_hw = SurfaceHardware()
         self.cfg: dict[str, Any] = copy.deepcopy(DEFAULT_CONFIG)
         self.last_telemetry: dict[str, Any] = {}
         self._syncing = False
         self._dirty = False
+        self._poll_in_flight = False
+        self._oled_timer_id: int = 0
+        self._pending_oled_pct: int | None = None
 
-        self._connect_daemon()
         self._build_ui()
-        self._load_initial_state()
+        self._connect_daemon_async()
 
-        # Poll telemetry every 2 seconds
+        # Poll telemetry every 2 seconds (strictly async, never blocks GTK main loop)
         GLib.timeout_add(2000, self._on_poll_timer)
 
-    def _connect_daemon(self) -> None:
-        try:
-            self.proxy = Gio.DBusProxy.new_for_bus_sync(
-                Gio.BusType.SYSTEM,
-                Gio.DBusProxyFlags.NONE,
-                None,
-                BUS_NAME,
-                OBJECT_PATH,
-                BUS_NAME,
-                None,
-            )
-            if self.proxy.get_name_owner() is None:
-                self.proxy = None
-        except Exception:
-            self.proxy = None
+    def _connect_daemon_async(self) -> None:
+        Gio.DBusProxy.new_for_bus(
+            Gio.BusType.SYSTEM,
+            Gio.DBusProxyFlags.NONE,
+            None,
+            BUS_NAME,
+            OBJECT_PATH,
+            BUS_NAME,
+            None,
+            self._on_proxy_ready,
+        )
 
-    def _call_daemon(self, method: str, params: GLib.Variant | None = None) -> Any:
-        if self.proxy is None:
-            self._connect_daemon()
-        if self.proxy is None:
-            return None
+    def _on_proxy_ready(self, _source: Any, result: Gio.AsyncResult) -> None:
         try:
-            res = self.proxy.call_sync(
-                method,
-                params,
-                Gio.DBusCallFlags.NONE,
-                5000,
-                None,
-            )
-            return res.unpack()
+            proxy = Gio.DBusProxy.new_for_bus_finish(result)
+            if proxy.get_name_owner() is not None:
+                self.proxy = proxy
+                self._load_initial_state()
+                return
         except Exception:
-            return None
+            pass
+        self.proxy = None
+        self._set_connection_badge(False)
+
+    def _call_daemon_async(
+        self,
+        method: str,
+        params: GLib.Variant | None = None,
+        callback: Callable[[Any, str | None], None] | None = None,
+        timeout_ms: int = 10000,
+    ) -> None:
+        if self.proxy is None:
+            if callback:
+                callback(None, "Daemon offline")
+            return
+
+        def _done(proxy: Gio.DBusProxy, res: Gio.AsyncResult) -> None:
+            try:
+                val = proxy.call_finish(res).unpack()
+                if callback:
+                    callback(val, None)
+            except Exception as exc:
+                if callback:
+                    callback(None, str(exc))
+
+        self.proxy.call(
+            method,
+            params,
+            Gio.DBusCallFlags.NONE,
+            timeout_ms,
+            None,
+            _done,
+        )
 
     def _show_toast(self, text: str) -> None:
         toast = Adw.Toast.new(text)
@@ -808,20 +830,31 @@ class SurfaceWindow(Adw.ApplicationWindow):
         lbl.set_width_chars(5)
         wpctl = shutil.which("wpctl")
         if wpctl:
-            try:
-                out = subprocess.run(
-                    [wpctl, "get-volume", target], capture_output=True, text=True, timeout=1.5
-                ).stdout
-                for tok in out.split():
-                    try:
-                        pct = int(round(float(tok) * 100))
-                        scale.set_value(max(0, min(100, pct)))
-                        lbl.set_text(f"{pct}%")
-                        break
-                    except ValueError:
-                        continue
-            except Exception:
-                pass
+            def _load_vol() -> None:
+                try:
+                    out = subprocess.run(
+                        [wpctl, "get-volume", target], capture_output=True, text=True, timeout=1.5
+                    ).stdout
+                    for tok in out.split():
+                        try:
+                            pct = max(0, min(100, int(round(float(tok) * 100))))
+
+                            def _apply_initial(p: int = pct) -> bool:
+                                prev = self._syncing
+                                self._syncing = True
+                                scale.set_value(p)
+                                lbl.set_text(f"{p}%")
+                                self._syncing = prev
+                                return False
+
+                            GLib.idle_add(_apply_initial)
+                            break
+                        except ValueError:
+                            continue
+                except Exception:
+                    pass
+
+            threading.Thread(target=_load_vol, daemon=True).start()
 
             def _on_val(s: Gtk.Scale) -> None:
                 v = int(round(s.get_value()))
@@ -893,14 +926,16 @@ class SurfaceWindow(Adw.ApplicationWindow):
     # ---------------- State Sync & Event Handlers ----------------
 
     def _load_initial_state(self) -> None:
-        res = self._call_daemon("GetConfig")
-        if res is not None:
-            try:
-                self.cfg = json.loads(res[0])
-            except Exception:
-                pass
-        self._apply_cfg_to_widgets()
-        self._refresh_telemetry()
+        def _on_cfg(res: Any, _err: str | None) -> None:
+            if res is not None:
+                try:
+                    self.cfg = json.loads(res[0])
+                except Exception:
+                    pass
+                self._apply_cfg_to_widgets()
+            self._refresh_telemetry()
+
+        self._call_daemon_async("GetConfig", None, _on_cfg)
 
     def _apply_cfg_to_widgets(self) -> None:
         self._syncing = True
@@ -1082,11 +1117,14 @@ class SurfaceWindow(Adw.ApplicationWindow):
     def _on_kbd_bl_toggled(self, btn: Gtk.ToggleButton, level: int) -> None:
         if self._syncing or not btn.get_active():
             return
-        res = self._call_daemon("SetKeyboardBacklight", GLib.Variant("(i)", (level,)))
-        if res and res[0]:
-            self._sync_kbd_buttons(level)
-        else:
-            self._show_toast("Could not set keyboard backlight (daemon offline?)")
+
+        def _done(res: Any, err: str | None) -> None:
+            if res and res[0]:
+                self._sync_kbd_buttons(level)
+            else:
+                self._show_toast(f"Could not set keyboard backlight ({err or 'daemon offline'})")
+
+        self._call_daemon_async("SetKeyboardBacklight", GLib.Variant("(i)", (level,)), _done)
 
     def _sync_kbd_buttons(self, level: int) -> None:
         self._syncing = True
@@ -1102,46 +1140,73 @@ class SurfaceWindow(Adw.ApplicationWindow):
         self.oled_val_lbl.set_text(f"{val}%")
         if self._syncing:
             return
-        self._call_daemon("SetDisplayBacklight", GLib.Variant("(i)", (val,)))
+        self._pending_oled_pct = val
+        if self._oled_timer_id:
+            GLib.source_remove(self._oled_timer_id)
+        self._oled_timer_id = GLib.timeout_add(80, self._flush_oled_backlight)
+
+    def _flush_oled_backlight(self) -> bool:
+        self._oled_timer_id = 0
+        if self._pending_oled_pct is not None:
+            pct = self._pending_oled_pct
+            self._pending_oled_pct = None
+            self._call_daemon_async("SetDisplayBacklight", GLib.Variant("(i)", (pct,)))
+        return False
+
+    def _reload_config_and_telemetry(self, toast_msg: str) -> None:
+        def _on_cfg(cfg_res: Any, _err: str | None) -> None:
+            if cfg_res:
+                try:
+                    self.cfg = json.loads(cfg_res[0])
+                    self._apply_cfg_to_widgets()
+                except Exception:
+                    pass
+            self._refresh_telemetry()
+            self._show_toast(toast_msg)
+
+        self._call_daemon_async("GetConfig", None, _on_cfg)
 
     def _on_preset_clicked(self, _btn: Gtk.Button, preset_key: str) -> None:
-        res = self._call_daemon("ApplyPreset", GLib.Variant("(s)", (preset_key,)))
-        if res is None:
-            self._show_toast("slu-surface-daemon is not running")
-            return
-        ok, msg = res
-        cfg_res = self._call_daemon("GetConfig")
-        if cfg_res:
-            self.cfg = json.loads(cfg_res[0])
-            self._apply_cfg_to_widgets()
-        self._refresh_telemetry()
         label = PRESETS.get(preset_key, {}).get("label", preset_key)
-        self._show_toast(f"Applied {label} preset" if ok else f"Preset warning: {msg}")
+        self._show_toast(f"Applying {label} preset…")
+
+        def _done(res: Any, err: str | None) -> None:
+            if res is None:
+                self._show_toast(f"Preset failed: {err or 'daemon offline'}")
+                return
+            ok, msg = res
+            self._reload_config_and_telemetry(
+                f"Applied {label} preset" if ok else f"Preset warning: {msg}"
+            )
+
+        self._call_daemon_async("ApplyPreset", GLib.Variant("(s)", (preset_key,)), _done, timeout_ms=20000)
 
     def _submit_config(self, cfg: dict[str, Any], ok_msg: str = "Settings applied") -> None:
-        res = self._call_daemon("ApplyConfig", GLib.Variant("(s)", (json.dumps(cfg),)))
-        if res is None:
-            self._show_toast("Cannot apply: slu-surface-daemon is offline")
-            return
-        ok, msg = res
-        cfg_res = self._call_daemon("GetConfig")
-        if cfg_res:
-            self.cfg = json.loads(cfg_res[0])
-            self._apply_cfg_to_widgets()
-        self._refresh_telemetry()
-        self._show_toast(ok_msg if ok else f"Warning: {msg}")
+        self.apply_btn.set_sensitive(False)
+
+        def _done(res: Any, err: str | None) -> None:
+            if res is None:
+                self._mark_dirty(True)
+                self._show_toast(f"Cannot apply: {err or 'daemon offline'}")
+                return
+            ok, msg = res
+            self._reload_config_and_telemetry(ok_msg if ok else f"Warning: {msg}")
+
+        self._call_daemon_async("ApplyConfig", GLib.Variant("(s)", (json.dumps(cfg),)), _done, timeout_ms=20000)
 
     def _on_apply_clicked(self, _btn: Gtk.Button) -> None:
         cfg = self._collect_cfg_from_widgets()
         self._submit_config(cfg, "Hardware configuration saved & applied")
 
     def _on_reapply_clicked(self, _btn: Gtk.Button) -> None:
-        res = self._call_daemon("ReapplyCurrent")
-        if res and res[0]:
-            self._show_toast("Re-applied hardware configuration")
-            self._refresh_telemetry()
-        else:
-            self._show_toast("Re-apply failed (daemon offline?)")
+        def _done(res: Any, err: str | None) -> None:
+            if res and res[0]:
+                self._show_toast("Re-applied hardware configuration")
+                self._refresh_telemetry()
+            else:
+                self._show_toast(f"Re-apply failed ({err or 'daemon offline'})")
+
+        self._call_daemon_async("ReapplyCurrent", None, _done, timeout_ms=20000)
 
     def _on_reset_defaults_clicked(self, _btn: Gtk.Button) -> None:
         dlg = Adw.AlertDialog.new(
@@ -1157,16 +1222,14 @@ class SurfaceWindow(Adw.ApplicationWindow):
     def _on_reset_confirm(self, _dlg: Adw.AlertDialog, response: str) -> None:
         if response != "reset":
             return
-        res = self._call_daemon("ResetDefaults")
-        if res and res[0]:
-            cfg_res = self._call_daemon("GetConfig")
-            if cfg_res:
-                self.cfg = json.loads(cfg_res[0])
-                self._apply_cfg_to_widgets()
-            self._refresh_telemetry()
-            self._show_toast("Restored stock Surface Laptop Ultra N1X defaults")
-        else:
-            self._show_toast("Reset failed (daemon offline?)")
+
+        def _done(res: Any, err: str | None) -> None:
+            if res and res[0]:
+                self._reload_config_and_telemetry("Restored stock Surface Laptop Ultra N1X defaults")
+            else:
+                self._show_toast(f"Reset failed ({err or 'daemon offline'})")
+
+        self._call_daemon_async("ResetDefaults", None, _done, timeout_ms=20000)
 
     def _on_copy_diag_clicked(self, _btn: Gtk.Button) -> None:
         payload = json.dumps({"config": self.cfg, "telemetry": self.last_telemetry}, indent=2)
@@ -1176,34 +1239,46 @@ class SurfaceWindow(Adw.ApplicationWindow):
 
     # ---------------- Live Telemetry Refresh ----------------
 
-    def _on_poll_timer(self) -> bool:
-        self._refresh_telemetry()
-        return True
-
-    def _refresh_telemetry(self) -> None:
-        res = self._call_daemon("GetTelemetry")
-        if res is not None:
-            try:
-                data = json.loads(res[0])
-                daemon_ok = True
-            except Exception:
-                data = self.fallback_hw.snapshot()
-                daemon_ok = False
-        else:
-            data = self.fallback_hw.snapshot()
-            daemon_ok = False
-
-        self.last_telemetry = data
-
-        # Header connection status badge
+    def _set_connection_badge(self, daemon_ok: bool) -> None:
         for cls in ("pill-ok", "pill-warn", "pill-accent"):
             self.status_badge.remove_css_class(cls)
         if daemon_ok:
             self.status_badge.set_text("SAM EC Connected")
             self.status_badge.add_css_class("pill-ok")
         else:
-            self.status_badge.set_text("Read-Only (Daemon Offline)")
+            self.status_badge.set_text("Daemon Offline")
             self.status_badge.add_css_class("pill-warn")
+
+    def _on_poll_timer(self) -> bool:
+        self._refresh_telemetry()
+        return True
+
+    def _refresh_telemetry(self) -> None:
+        if self._poll_in_flight:
+            return
+        if self.proxy is None:
+            self._connect_daemon_async()
+            return
+        self._poll_in_flight = True
+
+        def _on_tel(res: Any, _err: str | None) -> None:
+            self._poll_in_flight = False
+            if res is None:
+                self._set_connection_badge(False)
+                return
+            try:
+                data = json.loads(res[0])
+            except Exception:
+                return
+            if not data:
+                return
+            self._apply_telemetry(data)
+
+        self._call_daemon_async("GetTelemetry", None, _on_tel, timeout_ms=4000)
+
+    def _apply_telemetry(self, data: dict[str, Any]) -> None:
+        self.last_telemetry = data
+        self._set_connection_badge(True)
 
         # Hero
         sysinfo = data.get("system", {})

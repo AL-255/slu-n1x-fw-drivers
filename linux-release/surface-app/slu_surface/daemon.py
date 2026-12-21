@@ -79,11 +79,14 @@ class SurfaceControlDaemon:
         self.hw = SurfaceHardware()
         self.cfg = load_config()
         self.curve_eval = ThermalCurveEvaluator()
-        self.lock = threading.RLock()
+        self.hw_lock = threading.RLock()
+        self.cache_lock = threading.Lock()
         self.connection: Gio.DBusConnection | None = None
         self.registration_id = 0
         self.loop = GLib.MainLoop()
-        self._timer_id: int = 0
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._worker_thread: threading.Thread | None = None
         self._last_applied_curve_fan: int | None = None
         self._last_applied_curve_clk: int | None = None
         self.curve_status: dict[str, Any] = {
@@ -93,6 +96,7 @@ class SurfaceControlDaemon:
             "fan_tier_name": "Linked",
             "clock_scale_pct": 100,
         }
+        self._cached_telemetry_json: str = "{}"
 
     def _check_polkit(self, connection: Gio.DBusConnection, sender: str) -> bool:
         """Verify caller is authorized via Polkit (or is root UID 0)."""
@@ -135,8 +139,97 @@ class SurfaceControlDaemon:
             LOG.warning("Polkit authorization check failed for %s: %s", sender, exc)
             return False
 
+    def _select_sensor_temp(self, thermals: dict[str, Any], gpu: dict[str, Any], sensor: str) -> float:
+        if sensor == "gpu" and gpu.get("available"):
+            return float(gpu.get("temp_c", 0.0))
+        if sensor == "chassis_max":
+            return float(thermals.get("chassis_max_c", 0.0))
+        return float(thermals.get("soc_max_c", 0.0))
+
+    def _evaluate_curve_with_snapshot(self, snap: dict[str, Any]) -> None:
+        curve = self.cfg["curve"]
+        if not curve["enabled"]:
+            self.curve_status = {
+                "active": False,
+                "sensor_temp_c": 0.0,
+                "fan_tier": None,
+                "fan_tier_name": self.cfg["ec"]["fan_mode"].title(),
+                "clock_scale_pct": 100,
+            }
+            return
+
+        thermals = snap.get("thermals", {})
+        gpu = snap.get("gpu", {})
+        temp_c = self._select_sensor_temp(thermals, gpu, curve["sensor"])
+        hyst = float(curve["hysteresis_c"])
+
+        fan_tier = self.curve_eval.evaluate_fan_tier(curve["fan_points"], temp_c, hyst)
+        if fan_tier != self._last_applied_curve_fan:
+            if self.hw.set_ec_fan_tier(fan_tier):
+                self._last_applied_curve_fan = fan_tier
+                LOG.info(
+                    "Curve: temp=%.1fC -> EC fan tier %d (%s)",
+                    temp_c,
+                    fan_tier,
+                    FAN_TIER_NAMES[fan_tier],
+                )
+
+        clk_pct = 100
+        if curve["clock_curve_enabled"]:
+            clk_pct = self.curve_eval.evaluate_clock_pct(curve["clock_points"], temp_c, hyst)
+            if clk_pct != self._last_applied_curve_clk:
+                cpu = self.cfg["cpu"]
+                gpu_cfg = self.cfg["gpu"]
+                self.hw.set_cpu(
+                    governor=cpu["governor"],
+                    auto_select=cpu["auto_select"],
+                    epp=cpu["epp"],
+                    pcore_min_mhz=cpu["pcore_min_mhz"],
+                    pcore_max_mhz=cpu["pcore_max_mhz"],
+                    ecore_min_mhz=cpu["ecore_min_mhz"],
+                    ecore_max_mhz=cpu["ecore_max_mhz"],
+                    clock_scale_pct=clk_pct,
+                )
+                self.hw.set_gpu(
+                    clock_lock_enabled=gpu_cfg["clock_lock_enabled"],
+                    min_mhz=gpu_cfg["min_mhz"],
+                    max_mhz=gpu_cfg["max_mhz"],
+                    runtime_pm=gpu_cfg["runtime_pm"],
+                    clock_scale_pct=clk_pct,
+                )
+                self._last_applied_curve_clk = clk_pct
+                LOG.info("Curve: temp=%.1fC -> clock scale %d%%", temp_c, clk_pct)
+
+        self.curve_status = {
+            "active": True,
+            "sensor_temp_c": round(temp_c, 1),
+            "fan_tier": fan_tier,
+            "fan_tier_name": FAN_TIER_NAMES.get(fan_tier, str(fan_tier)),
+            "clock_scale_pct": clk_pct,
+        }
+
+    def _refresh_snapshot_once(self) -> None:
+        with self.hw_lock:
+            snap = self.hw.snapshot()
+            self._evaluate_curve_with_snapshot(snap)
+            snap["curve_status"] = dict(self.curve_status)
+        encoded = json.dumps(snap)
+        with self.cache_lock:
+            self._cached_telemetry_json = encoded
+
+    def _background_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self._refresh_snapshot_once()
+            except Exception as exc:
+                LOG.warning("Background telemetry/curve tick error: %s", exc)
+            interval = float(self.cfg["curve"].get("poll_interval_s", 2.0))
+            interval = max(1.5, min(10.0, interval))
+            self._wake_event.wait(timeout=interval)
+            self._wake_event.clear()
+
     def apply_full_config(self, cfg: dict[str, Any], persist: bool = True) -> tuple[bool, str]:
-        with self.lock:
+        with self.hw_lock:
             clean = save_config(cfg) if persist else validate_config(cfg)
             self.cfg = clean
             self.curve_eval.reset()
@@ -178,26 +271,18 @@ class SurfaceControlDaemon:
             ):
                 errors.append("gpu_clocks")
 
-            self._restart_curve_timer()
-            if clean["curve"]["enabled"]:
-                self._tick_curve()
-            else:
-                self.curve_status = {
-                    "active": False,
-                    "sensor_temp_c": 0.0,
-                    "fan_tier": None,
-                    "fan_tier_name": ec["fan_mode"].title(),
-                    "clock_scale_pct": 100,
-                }
+            # Immediately refresh cached telemetry + evaluate curve if enabled
+            self._refresh_snapshot_once()
+            self._wake_event.set()
+            GLib.idle_add(self._emit_config_changed)
 
-            self._emit_config_changed()
             if errors:
                 return (False, "Partial apply; failed: " + ", ".join(errors))
             return (True, "Applied successfully")
 
-    def _emit_config_changed(self) -> None:
+    def _emit_config_changed(self) -> bool:
         if self.connection is None:
-            return
+            return False
         try:
             self.connection.emit_signal(
                 None,
@@ -208,78 +293,63 @@ class SurfaceControlDaemon:
             )
         except Exception:
             pass
+        return False
 
-    def _restart_curve_timer(self) -> None:
-        if self._timer_id:
-            GLib.source_remove(self._timer_id)
-            self._timer_id = 0
-        if self.cfg["curve"]["enabled"]:
-            interval_ms = max(1000, int(self.cfg["curve"]["poll_interval_s"] * 1000))
-            self._timer_id = GLib.timeout_add(interval_ms, self._on_curve_timer)
-
-    def _select_sensor_temp(self, thermals: dict[str, Any], gpu: dict[str, Any], sensor: str) -> float:
-        if sensor == "gpu" and gpu.get("available"):
-            return float(gpu.get("temp_c", 0.0))
-        if sensor == "chassis_max":
-            return float(thermals.get("chassis_max_c", 0.0))
-        return float(thermals.get("soc_max_c", 0.0))
-
-    def _tick_curve(self) -> None:
-        with self.lock:
-            curve = self.cfg["curve"]
-            if not curve["enabled"]:
-                return
-            thermals = self.hw.get_thermals_and_fan()
-            gpu = self.hw.get_gpu() if curve["sensor"] == "gpu" else {}
-            temp_c = self._select_sensor_temp(thermals, gpu, curve["sensor"])
-            hyst = float(curve["hysteresis_c"])
-
-            fan_tier = self.curve_eval.evaluate_fan_tier(curve["fan_points"], temp_c, hyst)
-            if fan_tier != self._last_applied_curve_fan:
-                if self.hw.set_ec_fan_tier(fan_tier):
-                    self._last_applied_curve_fan = fan_tier
-                    LOG.info("Curve: temp=%.1fC -> EC fan tier %d (%s)", temp_c, fan_tier, FAN_TIER_NAMES[fan_tier])
-
-            clk_pct = 100
-            if curve["clock_curve_enabled"]:
-                clk_pct = self.curve_eval.evaluate_clock_pct(curve["clock_points"], temp_c, hyst)
-                if clk_pct != self._last_applied_curve_clk:
-                    cpu = self.cfg["cpu"]
-                    gpu_cfg = self.cfg["gpu"]
-                    self.hw.set_cpu(
-                        governor=cpu["governor"],
-                        auto_select=cpu["auto_select"],
-                        epp=cpu["epp"],
-                        pcore_min_mhz=cpu["pcore_min_mhz"],
-                        pcore_max_mhz=cpu["pcore_max_mhz"],
-                        ecore_min_mhz=cpu["ecore_min_mhz"],
-                        ecore_max_mhz=cpu["ecore_max_mhz"],
-                        clock_scale_pct=clk_pct,
+    def _run_mutating_async(
+        self,
+        connection: Gio.DBusConnection,
+        sender: str,
+        method_name: str,
+        parameters: GLib.Variant,
+        invocation: Gio.DBusMethodInvocation,
+    ) -> None:
+        def _worker() -> None:
+            try:
+                if not self._check_polkit(connection, sender):
+                    GLib.idle_add(
+                        invocation.return_dbus_error,
+                        f"{BUS_NAME}.NotAuthorized",
+                        "Not authorized to change Surface hardware settings.",
                     )
-                    self.hw.set_gpu(
-                        clock_lock_enabled=gpu_cfg["clock_lock_enabled"],
-                        min_mhz=gpu_cfg["min_mhz"],
-                        max_mhz=gpu_cfg["max_mhz"],
-                        runtime_pm=gpu_cfg["runtime_pm"],
-                        clock_scale_pct=clk_pct,
+                    return
+
+                if method_name == "ApplyConfig":
+                    raw = json.loads(parameters.unpack()[0])
+                    ok, msg = self.apply_full_config(raw, persist=True)
+                elif method_name == "ApplyPreset":
+                    preset_name = parameters.unpack()[0]
+                    new_cfg = apply_preset_to_config(self.cfg, preset_name)
+                    ok, msg = self.apply_full_config(new_cfg, persist=True)
+                elif method_name == "ResetDefaults":
+                    ok, msg = self.apply_full_config(DEFAULT_CONFIG, persist=True)
+                elif method_name == "ReapplyCurrent":
+                    ok, msg = self.apply_full_config(self.cfg, persist=False)
+                elif method_name == "SetKeyboardBacklight":
+                    level = int(parameters.unpack()[0])
+                    with self.hw_lock:
+                        ok = self.hw.set_keyboard_backlight(level)
+                    self._wake_event.set()
+                    msg = "OK" if ok else "Failed"
+                elif method_name == "SetDisplayBacklight":
+                    pct = int(parameters.unpack()[0])
+                    with self.hw_lock:
+                        ok = self.hw.set_display_backlight(pct)
+                    self._wake_event.set()
+                    msg = "OK" if ok else "Failed"
+                else:
+                    GLib.idle_add(
+                        invocation.return_dbus_error,
+                        f"{BUS_NAME}.UnknownMethod",
+                        f"Unknown method: {method_name}",
                     )
-                    self._last_applied_curve_clk = clk_pct
-                    LOG.info("Curve: temp=%.1fC -> clock scale %d%%", temp_c, clk_pct)
+                    return
 
-            self.curve_status = {
-                "active": True,
-                "sensor_temp_c": round(temp_c, 1),
-                "fan_tier": fan_tier,
-                "fan_tier_name": FAN_TIER_NAMES.get(fan_tier, str(fan_tier)),
-                "clock_scale_pct": clk_pct,
-            }
+                GLib.idle_add(invocation.return_value, GLib.Variant("(bs)", (ok, msg)))
+            except Exception as exc:
+                LOG.exception("D-Bus method %s failed", method_name)
+                GLib.idle_add(invocation.return_dbus_error, f"{BUS_NAME}.Error", str(exc))
 
-    def _on_curve_timer(self) -> bool:
-        try:
-            self._tick_curve()
-        except Exception as exc:
-            LOG.warning("Curve tick error: %s", exc)
-        return self.cfg["curve"]["enabled"]
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _handle_method_call(
         self,
@@ -291,56 +361,17 @@ class SurfaceControlDaemon:
         parameters: GLib.Variant,
         invocation: Gio.DBusMethodInvocation,
     ) -> None:
-        try:
-            if method_name == "GetTelemetry":
-                snap = self.hw.snapshot()
-                snap["curve_status"] = self.curve_status
-                invocation.return_value(GLib.Variant("(s)", (json.dumps(snap),)))
-                return
+        if method_name == "GetTelemetry":
+            with self.cache_lock:
+                payload = self._cached_telemetry_json
+            invocation.return_value(GLib.Variant("(s)", (payload,)))
+            return
 
-            if method_name == "GetConfig":
-                with self.lock:
-                    invocation.return_value(GLib.Variant("(s)", (json.dumps(self.cfg),)))
-                return
+        if method_name == "GetConfig":
+            invocation.return_value(GLib.Variant("(s)", (json.dumps(self.cfg),)))
+            return
 
-            # All mutating operations require Polkit authorization
-            if not self._check_polkit(connection, sender):
-                invocation.return_dbus_error(
-                    f"{BUS_NAME}.NotAuthorized",
-                    "Not authorized to change Surface hardware settings.",
-                )
-                return
-
-            if method_name == "ApplyConfig":
-                raw = json.loads(parameters.unpack()[0])
-                ok, msg = self.apply_full_config(raw, persist=True)
-                invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
-            elif method_name == "ApplyPreset":
-                preset_name = parameters.unpack()[0]
-                new_cfg = apply_preset_to_config(self.cfg, preset_name)
-                ok, msg = self.apply_full_config(new_cfg, persist=True)
-                invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
-            elif method_name == "ResetDefaults":
-                ok, msg = self.apply_full_config(DEFAULT_CONFIG, persist=True)
-                invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
-            elif method_name == "ReapplyCurrent":
-                ok, msg = self.apply_full_config(self.cfg, persist=False)
-                invocation.return_value(GLib.Variant("(bs)", (ok, msg)))
-            elif method_name == "SetKeyboardBacklight":
-                level = int(parameters.unpack()[0])
-                ok = self.hw.set_keyboard_backlight(level)
-                invocation.return_value(GLib.Variant("(bs)", (ok, "OK" if ok else "Failed")))
-            elif method_name == "SetDisplayBacklight":
-                pct = int(parameters.unpack()[0])
-                ok = self.hw.set_display_backlight(pct)
-                invocation.return_value(GLib.Variant("(bs)", (ok, "OK" if ok else "Failed")))
-            else:
-                invocation.return_dbus_error(
-                    f"{BUS_NAME}.UnknownMethod", f"Unknown method: {method_name}"
-                )
-        except Exception as exc:
-            LOG.exception("D-Bus method %s failed", method_name)
-            invocation.return_dbus_error(f"{BUS_NAME}.Error", str(exc))
+        self._run_mutating_async(connection, sender, method_name, parameters, invocation)
 
     def _on_bus_acquired(self, connection: Gio.DBusConnection, _name: str) -> None:
         self.connection = connection
@@ -356,9 +387,17 @@ class SurfaceControlDaemon:
 
     def _on_name_acquired(self, _connection: Gio.DBusConnection, name: str) -> None:
         LOG.info("Acquired system D-Bus name %s", name)
-        if self.cfg.get("apply_on_boot", True):
-            ok, msg = self.apply_full_config(self.cfg, persist=False)
-            LOG.info("Boot apply: ok=%s (%s)", ok, msg)
+
+        def _boot_init() -> None:
+            if self.cfg.get("apply_on_boot", True):
+                ok, msg = self.apply_full_config(self.cfg, persist=False)
+                LOG.info("Boot apply: ok=%s (%s)", ok, msg)
+            else:
+                self._refresh_snapshot_once()
+            self._worker_thread = threading.Thread(target=self._background_loop, daemon=True)
+            self._worker_thread.start()
+
+        threading.Thread(target=_boot_init, daemon=True).start()
 
     def _on_name_lost(self, _connection: Gio.DBusConnection, name: str) -> None:
         LOG.error("Lost or failed to acquire D-Bus name %s", name)
@@ -378,8 +417,8 @@ class SurfaceControlDaemon:
         try:
             self.loop.run()
         finally:
-            if self._timer_id:
-                GLib.source_remove(self._timer_id)
+            self._stop_event.set()
+            self._wake_event.set()
             Gio.bus_unown_name(owner_id)
         return 0
 

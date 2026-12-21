@@ -54,7 +54,9 @@ chmod 0644 "${PKG_DEST}"/slu_surface/*.py
 # Entrypoint wrappers
 cat > "${BIN_DEST}/slu-surface" <<'EOF'
 #!/usr/bin/env python3
+import os
 import sys
+os.environ.setdefault("GSK_RENDERER", "gl")
 sys.path.insert(0, "/usr/local/lib/slu-surface")
 from slu_surface.app import main
 sys.exit(main())

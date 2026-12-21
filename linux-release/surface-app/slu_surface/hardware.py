@@ -11,6 +11,7 @@ import platform
 import shutil
 import struct
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,9 @@ class SurfaceHardware:
 
     def __init__(self) -> None:
         self._sam_fw_cache: str | None = None
+        self._sysinfo_cache: dict[str, Any] | None = None
+        self._bat_slow_cache: dict[str, Any] | None = None
+        self._bat_slow_ts: float = 0.0
         self._gpu_pci_path: Path | None = self._find_gpu_pci_path()
         self._last_gpu_lock: tuple[bool, int, int] | None = None
 
@@ -234,7 +238,7 @@ class SurfaceHardware:
 
     # ---- Battery & Power Supply ----
 
-    def get_battery(self) -> dict[str, Any]:
+    def get_battery(self, force_ucm: bool = False) -> dict[str, Any]:
         bat = Path("/sys/class/power_supply/BAT1")
         adp = Path("/sys/class/power_supply/ADP1")
         if not bat.exists():
@@ -242,14 +246,31 @@ class SurfaceHardware:
 
         en_now = _read_int(bat / "energy_now", 0) or 0
         en_full = _read_int(bat / "energy_full", 0) or 0
-        en_design = _read_int(bat / "energy_full_design", 0) or 0
         pwr_now = _read_int(bat / "power_now", 0) or 0
         volt_now = _read_int(bat / "voltage_now", 0) or 0
         cap = _read_int(bat / "capacity", 0) or 0
-        limit = _read_int(bat / "charge_control_end_threshold", 100) or 100
-        cycles = _read_int(bat / "cycle_count", 0) or 0
-        raw_ct = _read_text(bat / "charge_types", "")
-        charge_mode = "custom" if "[Custom]" in raw_ct else "adaptive"
+
+        # charge_control_end_threshold / charge_types trigger SAM UART UCM queries
+        # that can block ~1s on retry; cache them for 30s and refresh on write.
+        now = time.monotonic()
+        if force_ucm or self._bat_slow_cache is None or (now - self._bat_slow_ts) >= 30.0:
+            en_design = _read_int(bat / "energy_full_design", 0) or 0
+            limit = _read_int(bat / "charge_control_end_threshold", 100) or 100
+            cycles = _read_int(bat / "cycle_count", 0) or 0
+            raw_ct = _read_text(bat / "charge_types", "")
+            charge_mode = "custom" if "[Custom]" in raw_ct else "adaptive"
+            self._bat_slow_cache = {
+                "energy_design": en_design,
+                "charge_limit": limit,
+                "cycle_count": cycles,
+                "charge_mode": charge_mode,
+                "manufacturer": _read_text(bat / "manufacturer", ""),
+                "model": _read_text(bat / "model_name", ""),
+            }
+            self._bat_slow_ts = now
+
+        slow = self._bat_slow_cache
+        en_design = slow["energy_design"]
         health_pct = round((en_full / en_design) * 100.0, 1) if en_design > 0 else 100.0
 
         return {
@@ -257,17 +278,17 @@ class SurfaceHardware:
             "ac_online": _read_int(adp / "online", 0) == 1,
             "status": _read_text(bat / "status", "Unknown"),
             "capacity": cap,
-            "charge_mode": charge_mode,
-            "charge_limit": limit,
+            "charge_mode": slow["charge_mode"],
+            "charge_limit": slow["charge_limit"],
             "power_w": round(pwr_now / 1_000_000.0, 2),
             "voltage_v": round(volt_now / 1_000_000.0, 2),
             "energy_now_wh": round(en_now / 1_000_000.0, 2),
             "energy_full_wh": round(en_full / 1_000_000.0, 2),
             "energy_design_wh": round(en_design / 1_000_000.0, 2),
             "health_pct": health_pct,
-            "cycle_count": cycles,
-            "manufacturer": _read_text(bat / "manufacturer", ""),
-            "model": _read_text(bat / "model_name", ""),
+            "cycle_count": slow["cycle_count"],
+            "manufacturer": slow["manufacturer"],
+            "model": slow["model"],
         }
 
     def set_battery_charging(self, mode: str, limit: int) -> bool:
@@ -279,9 +300,13 @@ class SurfaceHardware:
             # 100% switches surface_battery back to SAM_BATTERY_UCM_ADAPTIVE
             ok1 = _write_text(bat / "charge_control_end_threshold", "100")
             ok2 = _write_text(bat / "charge_types", "Adaptive")
-            return ok1 or ok2
-        # Writing < 100 sets SAM_BATTERY_UCM_USER_LIMIT directly
-        return _write_text(bat / "charge_control_end_threshold", str(limit))
+            ok = ok1 or ok2
+        else:
+            # Writing < 100 sets SAM_BATTERY_UCM_USER_LIMIT directly
+            ok = _write_text(bat / "charge_control_end_threshold", str(limit))
+        # Immediately invalidate UCM cache so next snapshot reflects the new limit
+        self._bat_slow_cache = None
+        return ok
 
     # ---- Type-C UCSI & USB4 ----
 
@@ -571,12 +596,14 @@ class SurfaceHardware:
         }
 
     def get_system_info(self) -> dict[str, Any]:
-        return {
-            "product_name": _read_text("/sys/class/dmi/id/product_name", "Surface Laptop Ultra"),
-            "bios_version": _read_text("/sys/class/dmi/id/bios_version", "Unknown"),
-            "kernel": platform.release(),
-            "sam_firmware": self.get_sam_firmware_version(),
-        }
+        if self._sysinfo_cache is None:
+            self._sysinfo_cache = {
+                "product_name": _read_text("/sys/class/dmi/id/product_name", "Surface Laptop Ultra"),
+                "bios_version": _read_text("/sys/class/dmi/id/bios_version", "Unknown"),
+                "kernel": platform.release(),
+                "sam_firmware": self.get_sam_firmware_version(),
+            }
+        return self._sysinfo_cache
 
     def snapshot(self) -> dict[str, Any]:
         thermals = self.get_thermals_and_fan()
