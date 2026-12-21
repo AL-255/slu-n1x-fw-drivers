@@ -11,6 +11,7 @@ import platform
 import shutil
 import struct
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -110,10 +111,15 @@ class SurfaceHardware:
     """Reads telemetry and applies hardware knobs on Surface Laptop Ultra N1X."""
 
     def __init__(self) -> None:
+        self._sam_lock = threading.Lock()
         self._sam_fw_cache: str | None = None
         self._sysinfo_cache: dict[str, Any] | None = None
         self._bat_slow_cache: dict[str, Any] | None = None
         self._bat_slow_ts: float = 0.0
+        self._fan_cache: int = 0
+        self._fan_ts: float = 0.0
+        self._sam_sensors_cache: list[dict[str, Any]] = []
+        self._sam_sensors_ts: float = 0.0
         self._gpu_pci_path: Path | None = self._find_gpu_pci_path()
         self._last_gpu_lock: tuple[bool, int, int] | None = None
 
@@ -173,8 +179,16 @@ class SurfaceHardware:
     def set_ec_fan_tier(self, tier: int) -> bool:
         """Directly send SSAM FAN profile (1=Quiet, 2=Normal, 3=High, 4=Max)."""
         tier = max(1, min(4, int(tier)))
-        status, _ = _ssam_ioctl(0x05, 0x01, 0x0E, 0x01, payload=bytes([tier]), expect_resp_len=0)
-        return status == 0
+        for attempt in range(2):
+            with self._sam_lock:
+                status, _ = _ssam_ioctl(
+                    0x05, 0x01, 0x0E, 0x01, payload=bytes([tier]), expect_resp_len=0
+                )
+            if status == 0:
+                return True
+            if attempt == 0:
+                time.sleep(0.15)
+        return False
 
     def set_ec_fan_mode(self, fan_mode: str, linked_profile: str) -> bool:
         if fan_mode == "linked":
@@ -187,28 +201,20 @@ class SurfaceHardware:
 
     # ---- Thermal & Fan Telemetry ----
 
-    def get_thermals_and_fan(self) -> dict[str, Any]:
-        fan_rpm: int | None = None
-        surface_sensors: list[dict[str, Any]] = []
+    def get_thermals_and_fan(self, include_sam_chassis: bool = True) -> dict[str, Any]:
+        now = time.monotonic()
         soc_zones: list[dict[str, Any]] = []
         wifi_temp_c: float | None = None
+
+        fan_hw: Path | None = None
+        sam_hw: Path | None = None
 
         for hw in sorted(Path("/sys/class/hwmon").glob("hwmon*")):
             name = _read_text(hw / "name")
             if name == "surface_fan":
-                fan_rpm = _read_int(hw / "fan1_input", 0)
+                fan_hw = hw
             elif name == "surface_thermal":
-                for inp in sorted(hw.glob("temp*_input"), key=lambda p: int(p.name[4:-6])):
-                    idx = inp.name[4:-6]
-                    val = _read_int(inp)
-                    if val is None or val <= -200000:
-                        continue
-                    label = _read_text(hw / f"temp{idx}_label", f"Sensor {idx}")
-                    surface_sensors.append({
-                        "id": f"temp{idx}",
-                        "label": label,
-                        "temp_c": round(val / 1000.0, 1),
-                    })
+                sam_hw = hw
             elif name == "acpitz":
                 for inp in sorted(hw.glob("temp*_input"), key=lambda p: int(p.name[4:-6])):
                     idx = inp.name[4:-6]
@@ -225,15 +231,46 @@ class SurfaceHardware:
                 if val is not None and 0 < val < 150000:
                     wifi_temp_c = round(val / 1000.0, 1)
 
+        # Throttle SAM UART fan RPM reads to every 4s to avoid saturating COM3 under heavy load
+        if fan_hw is not None and (self._fan_ts == 0.0 or (now - self._fan_ts) >= 4.0):
+            with self._sam_lock:
+                rpm = _read_int(fan_hw / "fan1_input")
+            if rpm is not None:
+                self._fan_cache = rpm
+            self._fan_ts = now
+
+        # Throttle the 11 SAM chassis thermal reads to every 10s
+        if (
+            include_sam_chassis
+            and sam_hw is not None
+            and (self._sam_sensors_ts == 0.0 or (now - self._sam_sensors_ts) >= 10.0)
+        ):
+            sensors: list[dict[str, Any]] = []
+            for inp in sorted(sam_hw.glob("temp*_input"), key=lambda p: int(p.name[4:-6])):
+                idx = inp.name[4:-6]
+                with self._sam_lock:
+                    val = _read_int(inp)
+                if val is None or val <= -200000:
+                    continue
+                label = _read_text(sam_hw / f"temp{idx}_label", f"Sensor {idx}")
+                sensors.append({
+                    "id": f"temp{idx}",
+                    "label": label,
+                    "temp_c": round(val / 1000.0, 1),
+                })
+            if sensors:
+                self._sam_sensors_cache = sensors
+            self._sam_sensors_ts = now
+
         soc_max = max((z["temp_c"] for z in soc_zones), default=0.0)
-        chassis_max = max((s["temp_c"] for s in surface_sensors), default=0.0)
+        chassis_max = max((s["temp_c"] for s in self._sam_sensors_cache), default=0.0)
         return {
-            "fan_rpm": fan_rpm if fan_rpm is not None else 0,
+            "fan_rpm": self._fan_cache,
             "soc_max_c": soc_max,
             "chassis_max_c": chassis_max,
             "wifi_temp_c": wifi_temp_c,
             "soc_zones": soc_zones,
-            "surface_sensors": surface_sensors,
+            "surface_sensors": list(self._sam_sensors_cache),
         }
 
     # ---- Battery & Power Supply ----
@@ -605,8 +642,8 @@ class SurfaceHardware:
             }
         return self._sysinfo_cache
 
-    def snapshot(self) -> dict[str, Any]:
-        thermals = self.get_thermals_and_fan()
+    def snapshot(self, include_sam_chassis: bool = True) -> dict[str, Any]:
+        thermals = self.get_thermals_and_fan(include_sam_chassis=include_sam_chassis)
         gpu = self.get_gpu()
         return {
             "system": self.get_system_info(),

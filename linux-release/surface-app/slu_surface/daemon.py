@@ -7,6 +7,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from typing import Any
 
 import gi
@@ -96,7 +97,9 @@ class SurfaceControlDaemon:
             "fan_tier_name": "Linked",
             "clock_scale_pct": 100,
         }
+        self._cached_telemetry: dict[str, Any] = {}
         self._cached_telemetry_json: str = "{}"
+        self._last_client_poll_ts: float = 0.0
 
     def _check_polkit(self, connection: Gio.DBusConnection, sender: str) -> bool:
         """Verify caller is authorized via Polkit (or is root UID 0)."""
@@ -209,27 +212,38 @@ class SurfaceControlDaemon:
         }
 
     def _refresh_snapshot_once(self) -> None:
+        include_chassis = (
+            (time.monotonic() - self._last_client_poll_ts) <= 15.0
+            or self.cfg["curve"].get("sensor") == "chassis_max"
+        )
+        snap = self.hw.snapshot(include_sam_chassis=include_chassis)
         with self.hw_lock:
-            snap = self.hw.snapshot()
             self._evaluate_curve_with_snapshot(snap)
             snap["curve_status"] = dict(self.curve_status)
         encoded = json.dumps(snap)
         with self.cache_lock:
+            self._cached_telemetry = snap
             self._cached_telemetry_json = encoded
 
     def _background_loop(self) -> None:
         while not self._stop_event.is_set():
-            try:
-                self._refresh_snapshot_once()
-            except Exception as exc:
-                LOG.warning("Background telemetry/curve tick error: %s", exc)
+            client_active = (time.monotonic() - self._last_client_poll_ts) <= 12.0
+            curve_enabled = bool(self.cfg["curve"].get("enabled", False))
+            if client_active or curve_enabled or not self._cached_telemetry:
+                try:
+                    self._refresh_snapshot_once()
+                except Exception as exc:
+                    LOG.warning("Background telemetry/curve tick error: %s", exc)
             interval = float(self.cfg["curve"].get("poll_interval_s", 2.0))
-            interval = max(1.5, min(10.0, interval))
+            interval = max(2.0, min(10.0, interval)) if (client_active or curve_enabled) else 5.0
             self._wake_event.wait(timeout=interval)
             self._wake_event.clear()
 
-    def apply_full_config(self, cfg: dict[str, Any], persist: bool = True) -> tuple[bool, str]:
+    def apply_full_config(
+        self, cfg: dict[str, Any], persist: bool = True, force_all: bool = False
+    ) -> tuple[bool, str]:
         with self.hw_lock:
+            prev_cfg = self.cfg
             clean = save_config(cfg) if persist else validate_config(cfg)
             self.cfg = clean
             self.curve_eval.reset()
@@ -244,9 +258,16 @@ class SurfaceControlDaemon:
                 if not self.hw.set_ec_fan_mode(ec["fan_mode"], ec["platform_profile"]):
                     errors.append("ec_fan_mode")
 
+            # Only touch SAM battery UCM when charge mode/limit actually changed (or forced)
             bat = clean["battery"]
-            if not self.hw.set_battery_charging(bat["charge_mode"], bat["charge_limit"]):
-                errors.append("battery_charge_limit")
+            prev_bat = prev_cfg.get("battery", {})
+            if (
+                force_all
+                or bat["charge_mode"] != prev_bat.get("charge_mode")
+                or bat["charge_limit"] != prev_bat.get("charge_limit")
+            ):
+                if not self.hw.set_battery_charging(bat["charge_mode"], bat["charge_limit"]):
+                    errors.append("battery_charge_limit")
 
             cpu = clean["cpu"]
             if not self.hw.set_cpu(
@@ -271,8 +292,27 @@ class SurfaceControlDaemon:
             ):
                 errors.append("gpu_clocks")
 
-            # Immediately refresh cached telemetry + evaluate curve if enabled
-            self._refresh_snapshot_once()
+            # Update curve state & cached telemetry immediately without blocking on slow SAM reads
+            with self.cache_lock:
+                snap = dict(self._cached_telemetry) if self._cached_telemetry else {}
+            if snap:
+                self._evaluate_curve_with_snapshot(snap)
+                if "ec" in snap:
+                    snap["ec"] = dict(snap["ec"], current=ec["platform_profile"])
+                snap["curve_status"] = dict(self.curve_status)
+                encoded = json.dumps(snap)
+                with self.cache_lock:
+                    self._cached_telemetry = snap
+                    self._cached_telemetry_json = encoded
+            elif not clean["curve"]["enabled"]:
+                self.curve_status = {
+                    "active": False,
+                    "sensor_temp_c": 0.0,
+                    "fan_tier": None,
+                    "fan_tier_name": ec["fan_mode"].title(),
+                    "clock_scale_pct": 100,
+                }
+
             self._wake_event.set()
             GLib.idle_add(self._emit_config_changed)
 
@@ -321,9 +361,9 @@ class SurfaceControlDaemon:
                     new_cfg = apply_preset_to_config(self.cfg, preset_name)
                     ok, msg = self.apply_full_config(new_cfg, persist=True)
                 elif method_name == "ResetDefaults":
-                    ok, msg = self.apply_full_config(DEFAULT_CONFIG, persist=True)
+                    ok, msg = self.apply_full_config(DEFAULT_CONFIG, persist=True, force_all=True)
                 elif method_name == "ReapplyCurrent":
-                    ok, msg = self.apply_full_config(self.cfg, persist=False)
+                    ok, msg = self.apply_full_config(self.cfg, persist=False, force_all=True)
                 elif method_name == "SetKeyboardBacklight":
                     level = int(parameters.unpack()[0])
                     with self.hw_lock:
@@ -362,6 +402,10 @@ class SurfaceControlDaemon:
         invocation: Gio.DBusMethodInvocation,
     ) -> None:
         if method_name == "GetTelemetry":
+            was_idle = (time.monotonic() - self._last_client_poll_ts) > 12.0
+            self._last_client_poll_ts = time.monotonic()
+            if was_idle:
+                self._wake_event.set()
             with self.cache_lock:
                 payload = self._cached_telemetry_json
             invocation.return_value(GLib.Variant("(s)", (payload,)))
@@ -390,10 +434,9 @@ class SurfaceControlDaemon:
 
         def _boot_init() -> None:
             if self.cfg.get("apply_on_boot", True):
-                ok, msg = self.apply_full_config(self.cfg, persist=False)
+                ok, msg = self.apply_full_config(self.cfg, persist=False, force_all=True)
                 LOG.info("Boot apply: ok=%s (%s)", ok, msg)
-            else:
-                self._refresh_snapshot_once()
+            self._refresh_snapshot_once()
             self._worker_thread = threading.Thread(target=self._background_loop, daemon=True)
             self._worker_thread.start()
 
