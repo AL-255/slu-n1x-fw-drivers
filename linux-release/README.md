@@ -45,6 +45,10 @@ linux-release/
 ├── autotest/
 │   ├── slu-n1x-autotest.sh            # Automated bring-up test (Base/SAM/Audio -> NVIDIA -> S4 Stage 3a & Real Cold-Boot Stage 3b)
 │   └── slu-n1x-autotest.service
+├── surface-app/                       # Native GNOME "Surface" GTK4/Libadwaita hardware & EC curve control app + D-Bus daemon
+│   ├── install.sh                     # Idempotent installer (live Ubuntu & --root chroot)
+│   ├── data/                          # .desktop launcher, SVG icon, D-Bus/Polkit/systemd/sleep-restore assets
+│   └── slu_surface/                   # hardware.py, config.py, daemon.py, curve_editor.py, app.py
 └── patches/                           # 33 kernel + NVIDIA open module patch files (32 active, all verified zero-fuzz)
 ```
 

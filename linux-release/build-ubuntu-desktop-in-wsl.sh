@@ -720,7 +720,8 @@ apt-get install -y -qq --no-install-recommends \
     libnvidia-decode-620 libnvidia-encode-620 libnvidia-fbc1-620 \
     libnvidia-extra-620 libnvidia-cfg1-620 \
     nvidia-settings nvidia-prime \
-    mesa-utils vulkan-tools wayland-utils python3-minimal
+    mesa-utils vulkan-tools wayland-utils python3-minimal \
+    python3-gi python3-gi-cairo gir1.2-adw-1 gir1.2-gtk-4.0
 
 # Install Ubuntu 26.04 Desktop (GNOME/Wayland) while excluding unpatched DKMS/driver overrides
 apt-get install -y -qq \
@@ -784,6 +785,7 @@ snd_hda_acpi
 surface_aggregator
 surface_aggregator_registry
 surface_aggregator_hub
+surface_aggregator_cdev
 surface_hid
 surface_kbd
 surface_battery
@@ -1301,8 +1303,15 @@ exit 0
 EOF
 chmod +x "${MNT}/etc/initramfs-tools/scripts/local-premount/00-slu-resume-offset"
 
+# 9. Install GNOME "Surface" hardware control application & daemon
+if [ -f "${REPO}/linux-release/surface-app/install.sh" ]; then
+    bash "${REPO}/linux-release/surface-app/install.sh" --root "${MNT}"
+fi
+
 chroot "${MNT}" /usr/bin/env DEBIAN_FRONTEND=noninteractive KREL="${KREL}" bash -euxo pipefail <<'CHROOT_EOF'
 glib-compile-schemas --strict /usr/share/glib-2.0/schemas
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -f /usr/share/icons/hicolor || true
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications || true
 sed -i 's/^COMPRESS=.*/COMPRESS=gzip/' /etc/initramfs-tools/initramfs.conf || true
 systemctl set-default graphical.target
 systemctl enable \
@@ -1314,7 +1323,8 @@ systemctl enable \
     gdm3.service \
     slu-n1x-firstboot-storage.service \
     slu-n1x-audio-init.service \
-    slu-n1x-power-knobs.service || true
+    slu-n1x-power-knobs.service \
+    slu-surface-daemon.service || true
 depmod -a "${KREL}"
 /usr/sbin/update-initramfs -c -k "${KREL}"
 rm -f /boot/initrd.img-*WSL2* || true

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Surface
+GenericName=Surface Hardware Control
+Comment=Configure Surface Laptop Ultra (N1X) EC profiles, thermal curves, CPU/GPU clocks, battery limits, and peripherals
+Exec=/usr/local/bin/slu-surface
+Icon=io.github.slu_n1x.Surface
+Terminal=false
+Categories=System;Settings;HardwareSettings;GTK;
+Keywords=surface;ec;sam;fan;curve;thermal;battery;cppc;nvidia;n1x;gpu;backlight;
+StartupNotify=true
+StartupWMClass=io.github.slu_n1x.Surface

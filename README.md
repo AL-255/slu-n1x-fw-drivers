@@ -72,9 +72,10 @@ Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, 
 
 ---
 
-## Full Bring-Up Guide, Patch Manifest & Automated S4 Test Suite (`linux-release/`)
+## Full Bring-Up Guide, Patch Manifest, GNOME Surface App & Automated S4 Test Suite (`linux-release/`)
 
 - **[linux-release/README.md](linux-release/README.md)** — **Complete, hardware-validated bring-up guide** covering all 33 patch files (`0001`–`0033`), [`build-ubuntu-desktop-in-wsl.sh`](linux-release/build-ubuntu-desktop-in-wsl.sh) (full Ubuntu Desktop builder), [`update-partition-incremental.ps1`](linux-release/update-partition-incremental.ps1) (non-destructive in-place kernel/module updater), [`build-in-wsl.sh`](linux-release/build-in-wsl.sh) (headless bring-up + automated `s2idle`/Hybrid-Sleep/S4-Hibernation test image), ALSA SoundWire UCM2 speaker/headphone/mic routing, and critical bring-up lessons from Boots #1–#25.
+- **[linux-release/surface-app/README.md](linux-release/surface-app/README.md)** — **Native GNOME "Surface" Hardware Control App (GTK4 + Libadwaita)** + Polkit-protected D-Bus daemon (`slu-surface-daemon.service`) for Surface SAM EC profiles, independent EC fan tiers (`/dev/surface/aggregator`), interactive draggable thermal/fan & clock-scaling curves, N1X CPPC P-Core/E-Core & Blackwell GB20B GPU clock controls, SAM Smart Charging, USB-C UCSI / USB4 status, and peripherals (installed automatically by `build-ubuntu-desktop-in-wsl.sh` or live via `sudo bash linux-release/surface-app/install.sh`).
 
 ## Linux Driver Development & Architecture Guides (`docs/`)
 
@@ -92,6 +93,6 @@ Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, 
 
 | Directory | Contents | Index |
 | --- | --- | --- |
-| `linux-release/` | **Reproducible Linux ARM64 release package**: 33 kernel & `nvidia-open` patch files (`0001`–`0033`), `slu_n1x_carveout.c`, Ubuntu Desktop & headless WSL2 builders, raw GPT flasher, in-place incremental partition updater, ESP/GRUB installer, and automated bring-up + S4 hibernation test suite | [linux-release/README.md](linux-release/README.md) |
+| `linux-release/` | **Reproducible Linux ARM64 release package**: 33 kernel & `nvidia-open` patch files (`0001`–`0033`), `slu_n1x_carveout.c`, **GNOME "Surface" GTK4/Libadwaita hardware & curve control app (`surface-app/`)**, Ubuntu Desktop & headless WSL2 builders, raw GPT flasher, in-place incremental partition updater, ESP/GRUB installer, and automated bring-up + S4 hibernation test suite | [linux-release/README.md](linux-release/README.md) · [surface-app](linux-release/surface-app/README.md) |
 | `docs/` | Linux ARM64 bring-up, subsystem architecture, and sleep/hibernation root-cause guides | See links above |
 | `hardware/acpi/` | Platform ACPI table metadata index (`DSDT`, 6 `SSDT`s, `FACP`, `FACS`, `XSDT`, `MCFG`, `APIC`, `PPTT`, `GTDT`, `IORT`, `CSRT`, `DBG2`, `SPCR`, `SDEV`, `TPM2`, `RMEM`, `FPDT`, `BGRT`, `RGRT`, `MISC`) | [acpi-tables.json](hardware/acpi/acpi-tables.json) · [static-tables.json](hardware/acpi/static-tables.json) |
