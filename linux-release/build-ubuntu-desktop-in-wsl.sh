@@ -718,6 +718,7 @@ apt-get install -y -qq --no-install-recommends \
     libnvidia-compute-620 nvidia-compute-utils-620 \
     libnvidia-decode-620 libnvidia-encode-620 libnvidia-fbc1-620 \
     libnvidia-extra-620 libnvidia-cfg1-620 \
+    nvidia-settings nvidia-prime \
     mesa-utils vulkan-tools wayland-utils python3-minimal
 
 # Install Ubuntu 26.04 Desktop (GNOME/Wayland) while excluding unpatched DKMS/driver overrides
