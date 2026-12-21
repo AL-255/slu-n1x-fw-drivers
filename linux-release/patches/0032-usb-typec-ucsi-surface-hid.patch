@@ -2,14 +2,17 @@ From: Surface Laptop Ultra N1X Bring-Up
 Subject: [PATCH] usb: typec: ucsi: add Surface SAM HID UCSI transport driver (045e:0c97)
 
 Microsoft Surface Laptop Ultra exposes its USB Type-C UCSI PPM over Surface
-SAM HID device 045e:0c97 using 49-byte Feature/Input Report 0x32 rather than
-an ACPI PNP0CA0 device. Add ucsi_surface_hid to wire GET_REPORT, SET_REPORT,
-and asynchronous input report CCI notifications into the Linux UCSI core.
+SAM HID device 045e:0c97 using 49-byte Feature Report 0x32 and 3-byte Input
+Report 0x32 doorbell notifications rather than an ACPI PNP0CA0 device. Add
+ucsi_surface_hid to wire GET_REPORT, SET_REPORT, and asynchronous input
+report CCI notifications (reading CCI via GET_REPORT on short doorbell
+notifications) into the Linux UCSI core.
 ---
 diff --git a/drivers/usb/typec/ucsi/Kconfig b/drivers/usb/typec/ucsi/Kconfig
+index 87dd992..2ec5ef7 100644
 --- a/drivers/usb/typec/ucsi/Kconfig
 +++ b/drivers/usb/typec/ucsi/Kconfig
-@@ -104,4 +104,15 @@
+@@ -104,4 +104,15 @@ config UCSI_HUAWEI_GAOKUN
  	  To compile the driver as a module, choose M here: the module will be
  	  called ucsi_huawei_gaokun.
  
@@ -26,9 +29,10 @@ diff --git a/drivers/usb/typec/ucsi/Kconfig b/drivers/usb/typec/ucsi/Kconfig
 +
  endif
 diff --git a/drivers/usb/typec/ucsi/Makefile b/drivers/usb/typec/ucsi/Makefile
+index c7e38bf..15c21ae 100644
 --- a/drivers/usb/typec/ucsi/Makefile
 +++ b/drivers/usb/typec/ucsi/Makefile
-@@ -28,3 +28,4 @@
+@@ -28,3 +28,4 @@ obj-$(CONFIG_UCSI_PMIC_GLINK)		+= ucsi_glink.o
  obj-$(CONFIG_CROS_EC_UCSI)		+= cros_ec_ucsi.o
  obj-$(CONFIG_UCSI_LENOVO_YOGA_C630)	+= ucsi_yoga_c630.o
  obj-$(CONFIG_UCSI_HUAWEI_GAOKUN)	+= ucsi_huawei_gaokun.o
@@ -37,7 +41,7 @@ diff --git a/drivers/usb/typec/ucsi/ucsi_surface_hid.c b/drivers/usb/typec/ucsi/
 new file mode 100644
 --- /dev/null
 +++ b/drivers/usb/typec/ucsi/ucsi_surface_hid.c
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,336 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * UCSI HID transport driver for Microsoft Surface SAM Type-C PPM
@@ -81,6 +85,7 @@ new file mode 100644
 +	spinlock_t notify_lock;
 +	u32 pending_cci;
 +	bool cci_pending;
++	bool need_cci_read;
 +	bool active;
 +	struct work_struct notify_work;
 +};
@@ -180,17 +185,28 @@ new file mode 100644
 +		container_of(work, struct ucsi_surface_hid, notify_work);
 +	unsigned long flags;
 +	u32 cci;
-+	bool has_cci;
++	bool has_cci, need_read;
++	int ret;
 +
 +	for (;;) {
 +		spin_lock_irqsave(&uhid->notify_lock, flags);
 +		has_cci = uhid->cci_pending && uhid->active;
++		need_read = uhid->need_cci_read;
 +		cci = uhid->pending_cci;
 +		uhid->cci_pending = false;
++		uhid->need_cci_read = false;
 +		spin_unlock_irqrestore(&uhid->notify_lock, flags);
 +
 +		if (!has_cci)
 +			break;
++
++		if (need_read) {
++			ret = ucsi_surface_hid_read_cci(uhid->ucsi, &cci);
++			if (ret) {
++				hid_warn(uhid->hdev, "failed to read CCI after notify: %d\n", ret);
++				continue;
++			}
++		}
 +
 +		ucsi_notify_common(uhid->ucsi, cci);
 +	}
@@ -202,19 +218,29 @@ new file mode 100644
 +{
 +	struct ucsi_surface_hid *uhid = hid_get_drvdata(hdev);
 +	unsigned long flags;
-+	u32 cci;
++	u32 cci = 0;
++	bool need_read = false;
 +
-+	if (!uhid || size < UCSI_SURFACE_OFF_CCI + sizeof(u32))
++	if (!uhid || size < 1)
 +		return 0;
 +
 +	if (data[0] != UCSI_SURFACE_HID_REPORT_ID)
 +		return 0;
 +
-+	cci = get_unaligned_le32(&data[UCSI_SURFACE_OFF_CCI]);
++	/*
++	 * Surface SAM HID 045e:0c97 sends a 3-byte Input Report 0x32
++	 * ([0x32, u16_doorbell]) to signal that Feature Report 0x32's CCI
++	 * field has updated; full 49-byte reports include CCI inline.
++	 */
++	if (size >= UCSI_SURFACE_OFF_CCI + sizeof(u32))
++		cci = get_unaligned_le32(&data[UCSI_SURFACE_OFF_CCI]);
++	else
++		need_read = true;
 +
 +	spin_lock_irqsave(&uhid->notify_lock, flags);
 +	if (uhid->active) {
 +		uhid->pending_cci = cci;
++		uhid->need_cci_read = need_read;
 +		uhid->cci_pending = true;
 +		schedule_work(&uhid->notify_work);
 +	}

@@ -5,13 +5,17 @@ Expose the HID Consumer Keyboard Backlight collection (0x0007) on the Surface
 Laptop Ultra I2C-HID keyboard (MSHW0794:00, 045E:0CC7) as LED class device
 microsoft::kbd_backlight for UPower and GNOME Quick Settings, and map HID
 Generic Desktop Call Mute Toggle (0x00e1) to KEY_MICMUTE.
----
 
+Surface Laptop Ultra keyboard firmware exposes its four brightness steps
+(0, 3, 6, 12) in Feature Report 0xD5, current brightness in Feature Report
+0xD6, brightness set via Output Report 0xD5 over the I2C-HID Output register
+(hid_hw_output_report), and hotkey press notifications in Input Report 0xD5.
+---
 diff --git a/drivers/hid/hid-input.c b/drivers/hid/hid-input.c
-index edd6bbf..26fe90e 100644
+index 73e8d61..4086dde 100644
 --- a/drivers/hid/hid-input.c
 +++ b/drivers/hid/hid-input.c
-@@ -975,6 +975,10 @@ static void hidinput_configure_usage(struct hid_input *hidinput, struct hid_fiel
+@@ -952,6 +952,10 @@ static void hidinput_configure_usage(struct hid_input *hidinput, struct hid_fiel
  			}
  			goto unknown;
  
@@ -22,8 +26,309 @@ index edd6bbf..26fe90e 100644
  		default: goto unknown;
  		}
  
+diff --git a/drivers/hid/hid-microsoft.c b/drivers/hid/hid-microsoft.c
+index 18ac21c..af26f5f 100644
+--- a/drivers/hid/hid-microsoft.c
++++ b/drivers/hid/hid-microsoft.c
+@@ -12,10 +12,13 @@
+ /*
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/input.h>
+ #include <linux/hid.h>
++#include <linux/leds.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ 
+ #include "hid-ids.h"
+ 
+@@ -27,6 +30,14 @@
+ #define MS_DUPLICATE_USAGES	BIT(5)
+ #define MS_SURFACE_DIAL		BIT(6)
+ #define MS_QUIRK_FF		BIT(7)
++#define MS_KBD_BACKLIGHT	BIT(8)
++
++#define USB_DEVICE_ID_MS_SLU_KEYBOARD	0x0cc7
++
++#define MS_KBD_BL_REPORT_LEVELS		0xd5
++#define MS_KBD_BL_REPORT_SET		0xd5
++#define MS_KBD_BL_REPORT_GET		0xd6
++#define MS_KBD_BL_MAX_LEVELS		4
+ 
+ struct ms_data {
+ 	unsigned long quirks;
+@@ -35,6 +46,14 @@ struct ms_data {
+ 	__u8 strong;
+ 	__u8 weak;
+ 	void *output_report_dmabuf;
++	struct led_classdev kbd_bl;
++	struct mutex kbd_bl_lock;
++	struct work_struct kbd_bl_hotkey_work;
++	u8 kbd_bl_levels[MS_KBD_BL_MAX_LEVELS];
++	u8 kbd_bl_num_levels;
++	u8 kbd_bl_idx;
++	u8 kbd_bl_last_raw;
++	bool kbd_bl_registered;
+ };
+ 
+ #define XB1S_FF_REPORT		3
+@@ -362,6 +381,209 @@ static void ms_remove_ff(struct hid_device *hdev)
+ 	cancel_work_sync(&ms->ff_worker);
+ }
+ 
++static int ms_kbd_bl_read_raw(struct ms_data *ms, u8 *raw_out)
++{
++	u8 *buf;
++	int ret;
++
++	buf = kzalloc(2, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	buf[0] = MS_KBD_BL_REPORT_GET;
++	ret = hid_hw_raw_request(ms->hdev, MS_KBD_BL_REPORT_GET, buf, 2,
++				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
++	if (ret >= 2) {
++		*raw_out = buf[1];
++		ret = 0;
++	} else if (ret >= 0) {
++		ret = -EIO;
++	}
++
++	kfree(buf);
++	return ret;
++}
++
++static u8 ms_kbd_bl_raw_to_idx(const struct ms_data *ms, u8 raw)
++{
++	u8 best = 0;
++	int best_diff = 256;
++	u8 i;
++
++	for (i = 0; i < ms->kbd_bl_num_levels; i++) {
++		int diff = abs((int)ms->kbd_bl_levels[i] - (int)raw);
++
++		if (diff < best_diff) {
++			best_diff = diff;
++			best = i;
++		}
++	}
++	return best;
++}
++
++static int ms_kbd_bl_write_idx_locked(struct ms_data *ms, u8 idx)
++{
++	u8 *buf;
++	int ret;
++
++	if (idx >= ms->kbd_bl_num_levels)
++		idx = ms->kbd_bl_num_levels - 1;
++
++	buf = kzalloc(2, GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	buf[0] = MS_KBD_BL_REPORT_SET;
++	buf[1] = ms->kbd_bl_levels[idx];
++
++	/*
++	 * Surface Laptop Ultra keyboard (045E:0CC7) expects Output Report 0xD5
++	 * via the I2C-HID Output register (hid_hw_output_report), matching
++	 * Windows hidi2c.sys; SET_REPORT over the Command register is ignored.
++	 */
++	ret = hid_hw_output_report(ms->hdev, buf, 2);
++	if (ret == -ENOSYS)
++		ret = hid_hw_raw_request(ms->hdev, MS_KBD_BL_REPORT_SET, buf, 2,
++					 HID_OUTPUT_REPORT, HID_REQ_SET_REPORT);
++
++	kfree(buf);
++	if (ret < 0) {
++		hid_warn(ms->hdev, "kbd backlight set idx=%u failed: %d\n", idx, ret);
++		return ret;
++	}
++
++	ms->kbd_bl_idx = idx;
++	ms->kbd_bl_last_raw = ms->kbd_bl_levels[idx];
++	return 0;
++}
++
++static int ms_kbd_bl_set_blocking(struct led_classdev *led_cdev,
++				  enum led_brightness value)
++{
++	struct ms_data *ms = container_of(led_cdev, struct ms_data, kbd_bl);
++	int ret;
++
++	mutex_lock(&ms->kbd_bl_lock);
++	ret = ms_kbd_bl_write_idx_locked(ms, (u8)value);
++	mutex_unlock(&ms->kbd_bl_lock);
++	return ret;
++}
++
++static enum led_brightness ms_kbd_bl_get(struct led_classdev *led_cdev)
++{
++	struct ms_data *ms = container_of(led_cdev, struct ms_data, kbd_bl);
++	enum led_brightness br;
++
++	mutex_lock(&ms->kbd_bl_lock);
++	br = ms->kbd_bl_idx;
++	mutex_unlock(&ms->kbd_bl_lock);
++	return br;
++}
++
++static void ms_kbd_bl_hotkey_worker(struct work_struct *work)
++{
++	struct ms_data *ms = container_of(work, struct ms_data, kbd_bl_hotkey_work);
++	u8 raw, next;
++
++	if (!ms->kbd_bl_registered)
++		return;
++
++	/* Wait briefly to see whether firmware already stepped/started fading */
++	msleep(150);
++
++	mutex_lock(&ms->kbd_bl_lock);
++	if (!ms_kbd_bl_read_raw(ms, &raw) && raw != ms->kbd_bl_last_raw) {
++		ms->kbd_bl_last_raw = raw;
++		next = ms_kbd_bl_raw_to_idx(ms, raw);
++		ms->kbd_bl_idx = next;
++	} else {
++		next = (ms->kbd_bl_idx + 1) % ms->kbd_bl_num_levels;
++		ms_kbd_bl_write_idx_locked(ms, next);
++	}
++	mutex_unlock(&ms->kbd_bl_lock);
++
++	led_classdev_notify_brightness_hw_changed(&ms->kbd_bl, next);
++}
++
++static int ms_raw_event(struct hid_device *hdev, struct hid_report *report,
++			u8 *data, int size)
++{
++	struct ms_data *ms = hid_get_drvdata(hdev);
++
++	if ((ms->quirks & MS_KBD_BACKLIGHT) && ms->kbd_bl_registered &&
++	    size >= 2 && data[0] == MS_KBD_BL_REPORT_SET && (data[1] & 0x01)) {
++		schedule_work(&ms->kbd_bl_hotkey_work);
++	}
++
++	return 0;
++}
++
++static int ms_init_kbd_backlight(struct hid_device *hdev)
++{
++	struct ms_data *ms = hid_get_drvdata(hdev);
++	u8 *buf;
++	u8 raw = 0;
++	int ret;
++
++	if (!(ms->quirks & MS_KBD_BACKLIGHT))
++		return 0;
++
++	ms->hdev = hdev;
++	mutex_init(&ms->kbd_bl_lock);
++	INIT_WORK(&ms->kbd_bl_hotkey_work, ms_kbd_bl_hotkey_worker);
++
++	/* Default levels for Surface Laptop Ultra (045E:0CC7) */
++	ms->kbd_bl_levels[0] = 0;
++	ms->kbd_bl_levels[1] = 3;
++	ms->kbd_bl_levels[2] = 6;
++	ms->kbd_bl_levels[3] = 12;
++	ms->kbd_bl_num_levels = 4;
++
++	buf = kzalloc(5, GFP_KERNEL);
++	if (buf) {
++		buf[0] = MS_KBD_BL_REPORT_LEVELS;
++		ret = hid_hw_raw_request(hdev, MS_KBD_BL_REPORT_LEVELS, buf, 5,
++					 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
++		if (ret >= 5 && buf[4] > buf[1]) {
++			memcpy(ms->kbd_bl_levels, &buf[1], MS_KBD_BL_MAX_LEVELS);
++			ms->kbd_bl_num_levels = MS_KBD_BL_MAX_LEVELS;
++		}
++		kfree(buf);
++	}
++
++	if (!ms_kbd_bl_read_raw(ms, &raw)) {
++		ms->kbd_bl_last_raw = raw;
++		ms->kbd_bl_idx = ms_kbd_bl_raw_to_idx(ms, raw);
++	}
++
++	ms->kbd_bl.name = "microsoft::kbd_backlight";
++	ms->kbd_bl.max_brightness = ms->kbd_bl_num_levels - 1;
++	ms->kbd_bl.brightness = ms->kbd_bl_idx;
++	ms->kbd_bl.flags = LED_BRIGHT_HW_CHANGED;
++	ms->kbd_bl.brightness_set_blocking = ms_kbd_bl_set_blocking;
++	ms->kbd_bl.brightness_get = ms_kbd_bl_get;
++
++	ret = devm_led_classdev_register(&hdev->dev, &ms->kbd_bl);
++	if (ret) {
++		hid_warn(hdev, "failed to register keyboard backlight LED: %d\n", ret);
++		return ret;
++	}
++
++	ms->kbd_bl_registered = true;
++	return 0;
++}
++
++static void ms_remove_kbd_backlight(struct hid_device *hdev)
++{
++	struct ms_data *ms = hid_get_drvdata(hdev);
++
++	if (!(ms->quirks & MS_KBD_BACKLIGHT))
++		return;
++
++	ms->kbd_bl_registered = false;
++	cancel_work_sync(&ms->kbd_bl_hotkey_work);
++}
++
+ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ {
+ 	unsigned long quirks = id->driver_data;
+@@ -379,7 +601,7 @@ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 	if (quirks & MS_NOGET)
+ 		hdev->quirks |= HID_QUIRK_NOGET;
+ 
+-	if (quirks & MS_SURFACE_DIAL)
++	if (quirks & (MS_SURFACE_DIAL | MS_KBD_BACKLIGHT))
+ 		hdev->quirks |= HID_QUIRK_INPUT_PER_APP;
+ 
+ 	ret = hid_parse(hdev);
+@@ -399,6 +621,8 @@ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 	if (ret)
+ 		hid_err(hdev, "could not initialize ff, continuing anyway");
+ 
++	ms_init_kbd_backlight(hdev);
++
+ 	return 0;
+ err_free:
+ 	return ret;
+@@ -406,6 +630,7 @@ static int ms_probe(struct hid_device *hdev, const struct hid_device_id *id)
+ 
+ static void ms_remove(struct hid_device *hdev)
+ {
++	ms_remove_kbd_backlight(hdev);
+ 	hid_hw_stop(hdev);
+ 	ms_remove_ff(hdev);
+ }
+@@ -459,6 +684,8 @@ static const struct hid_device_id ms_devices[] = {
+ 		.driver_data = MS_QUIRK_FF },
+ 	{ HID_BLUETOOTH_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_8BITDO_SN30_PRO_PLUS),
+ 		.driver_data = MS_QUIRK_FF },
++	{ HID_I2C_DEVICE(USB_VENDOR_ID_MICROSOFT, USB_DEVICE_ID_MS_SLU_KEYBOARD),
++		.driver_data = MS_KBD_BACKLIGHT },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(hid, ms_devices);
+@@ -470,6 +697,7 @@ static struct hid_driver ms_driver = {
+ 	.input_mapping = ms_input_mapping,
+ 	.input_mapped = ms_input_mapped,
+ 	.event = ms_event,
++	.raw_event = ms_raw_event,
+ 	.probe = ms_probe,
+ 	.remove = ms_remove,
+ };
 diff --git a/include/linux/hid.h b/include/linux/hid.h
-index 45f713f..48e761d 100644
+index 3be1fab..dd2e3fc 100644
 --- a/include/linux/hid.h
 +++ b/include/linux/hid.h
 @@ -226,6 +226,8 @@ struct hid_item {
@@ -35,6 +340,12 @@ index 45f713f..48e761d 100644
  
  #define HID_DC_BATTERYSTRENGTH	0x00060020
  
--- 
-2.56.0
-
+@@ -788,6 +790,8 @@ struct hid_descriptor {
+ 	.bus = BUS_BLUETOOTH, .vendor = (ven), .product = (prod)
+ #define HID_I2C_DEVICE(ven, prod)				\
+ 	.bus = BUS_I2C, .vendor = (ven), .product = (prod)
++#define HID_SPI_DEVICE(ven, prod)				\
++	.bus = BUS_SPI, .vendor = (ven), .product = (prod)
+ 
+ #define HID_REPORT_ID(rep) \
+ 	.report_type = (rep)
