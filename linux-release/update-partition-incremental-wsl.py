@@ -88,7 +88,7 @@ def apply_incremental_update(nbd_dev: str, stage_dir: pathlib.Path):
             lines = modload.read_text().splitlines()
             existing = {line.strip() for line in lines if line.strip() and not line.strip().startswith("#")}
             added = []
-            for mod_name in ("ucsi_surface_hid", "thunderbolt_platform"):
+            for mod_name in ("ucsi_surface_hid", "thunderbolt_platform", "hid_microsoft"):
                 if mod_name not in existing:
                     lines.append(mod_name)
                     added.append(mod_name)

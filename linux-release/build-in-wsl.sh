@@ -175,10 +175,12 @@ scripts/config \
     --enable TYPEC_UCSI \
     --enable UCSI_ACPI \
     --module UCSI_SURFACE_HID \
+    --enable HIDRAW \
     --module SPI_HID \
     --module SPI_HID_ACPI \
     --enable HID_GENERIC \
     --enable HID_HAPTIC \
+    --module HID_MICROSOFT \
     --enable I2C_HID \
     --enable I2C_HID_ACPI \
     --enable HID_MULTITOUCH \
@@ -228,7 +230,7 @@ make olddefconfig
 # Note: scripts/config ignores lowercase 'x' in FONT_TER16x32; set directly in .config!
 sed -i 's/# CONFIG_FONT_TER16x32 is not set/CONFIG_FONT_TER16x32=y/' .config
 make olddefconfig
-for sym in CONFIG_HIBERNATION=y CONFIG_DEVICE_PRIVATE=y CONFIG_ZONE_DEVICE=y CONFIG_FONT_TER16x32=y CONFIG_PINCTRL_MT8901=y CONFIG_MTK_POWER_WRAP=y CONFIG_BLK_DEV_NVME=y; do
+for sym in CONFIG_HIBERNATION=y CONFIG_DEVICE_PRIVATE=y CONFIG_ZONE_DEVICE=y CONFIG_FONT_TER16x32=y CONFIG_PINCTRL_MT8901=y CONFIG_MTK_POWER_WRAP=y CONFIG_BLK_DEV_NVME=y CONFIG_HIDRAW=y CONFIG_UCSI_SURFACE_HID=m CONFIG_HID_MICROSOFT=m; do
     grep -q "^${sym}$" .config || { echo "FATAL: Missing required Kconfig ${sym}" >&2; exit 1; }
 done
 grep -E '^(CONFIG_HIBERNATION|CONFIG_FONTS|CONFIG_FONT_TER16x32|CONFIG_PM_DEBUG|CONFIG_DEVICE_PRIVATE|CONFIG_USB_XHCI_MTK_V2|CONFIG_SOUNDWIRE_MTK_MT8901_CLK)=' .config
@@ -346,6 +348,7 @@ surface_temp
 surface_platform_profile
 ucsi_surface_hid
 thunderbolt_platform
+hid_microsoft
 EOF
 
 cat > "${MNT}/etc/modprobe.d/slu-n1x-nvidia-stage.conf" <<'EOF'
