@@ -1,9 +1,74 @@
-# Ignore raw binary artifacts and temporary build outputs.
+# Ignore raw binary artifacts, firmware blobs, Windows driver dumps, and temporary build outputs.
 
+# Kernel / ACPI / build binaries
 *.img
 *.ko
 *.bin
 *.aml
 *.dsl
+*.efi
+
+# Firmware & hardware binary blobs
+*.fw
+*.fwbin
+*.mbn
+*.elf
+*.cap
+*.rom
+*.ucode
+*.fls
+*.dfu
+*.tbin
+*.fwp
+*.pak
+*.enc
+*.sig
+*.p7s
+*.hex
+*.s19
+*.ihex
+*.mdt
+*.b00
+*.b01
+*.b02
+
+# Windows driver binaries, catalogs, manifests, and registry exports
+*.sys
+*.dll
+*.exe
+*.cat
+*.inf
+*.pnf
+*.reg
+
+# Calibration, ICC/ICM color profiles, and tuning blobs
+*.icm
+*.icc
+*.cal
+*.lut
+*.tun
+*.tof
+*.sfd
+*.apx
+*.pb
+*.dat
+
+# Archives
+*.zip
+*.tar.gz
+*.tgz
+*.7z
+*.cab
+
+# Dump & extraction directories
 hardware/smbios/
+hardware/blobs/
+hardware/firmware/
 n1x-windows-blobs/
+windows-blobs/
+blobs/
+blobs-by-subsystem/
+driverstore/
+extra-dirs/
+firmware/
+firmware-tables/
