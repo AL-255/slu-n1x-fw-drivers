@@ -157,7 +157,11 @@ class SurfaceHardware:
             "cdev_available": os.path.exists(_SSAM_CDEV_PATH),
         }
 
-    def set_platform_profile(self, profile: str) -> bool:
+    def set_platform_profile(self, profile: str, force: bool = False) -> bool:
+        # Skip redundant SAM TMP+FAN write if already active (avoids unnecessary COM3 traffic)
+        if not force and _read_text("/sys/firmware/acpi/platform_profile") == profile:
+            return True
+
         # Sync power-profiles-daemon when profile maps cleanly to PPD modes
         ppd_map = {
             "low-power": "power-saver",
@@ -166,15 +170,20 @@ class SurfaceHardware:
         }
         ppd_bin = shutil.which("powerprofilesctl")
         if ppd_bin and profile in ppd_map:
-            res = subprocess.run(
-                [ppd_bin, "set", ppd_map[profile]],
-                capture_output=True,
-                text=True,
-                timeout=3,
-            )
-            if res.returncode == 0:
-                return True
-        return _write_text("/sys/firmware/acpi/platform_profile", profile)
+            try:
+                with self._sam_lock:
+                    res = subprocess.run(
+                        [ppd_bin, "set", ppd_map[profile]],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                if res.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        with self._sam_lock:
+            return _write_text("/sys/firmware/acpi/platform_profile", profile)
 
     def set_ec_fan_tier(self, tier: int) -> bool:
         """Directly send SSAM FAN profile (1=Quiet, 2=Normal, 3=High, 4=Max)."""
@@ -192,8 +201,8 @@ class SurfaceHardware:
 
     def set_ec_fan_mode(self, fan_mode: str, linked_profile: str) -> bool:
         if fan_mode == "linked":
-            # Re-applying platform_profile synchronizes SAM TMP + FAN tiers
-            return self.set_platform_profile(linked_profile)
+            # Force platform_profile write so SAM TMP + FAN tiers re-sync
+            return self.set_platform_profile(linked_profile, force=True)
         tier = FAN_MODE_TO_SSAM.get(fan_mode)
         if tier is None:
             return False
