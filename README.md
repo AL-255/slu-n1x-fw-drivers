@@ -4,9 +4,77 @@ Reproducible Linux ARM64 release package (`7.0.14-slu-n1x` + `nvidia-open 620.73
 
 ---
 
-## Start Here: Build a Bootable Linux System (`linux-release/`)
+## Quick Start: Build & Flash Dual-Boot Ubuntu 26.04 Desktop from Windows
 
-- **[linux-release/README.md](linux-release/README.md)** — **Complete, hardware-validated step-by-step guide** to build and install Ubuntu 26.04 ARM64 (`7.0.14-slu-n1x` + 22 active zero-fuzz patches `0001`–`0023` + dynamic IORT RMR carveout module + patched `nvidia-open 620.73.04` + standalone ARM64 GRUB + automated bring-up & S4 test suite) directly from Windows. Hardware-verified: Blackwell GB20B iGPU (`nvidia-smi` + `3270×2180` eDP), Surface SAM EC, **audible SoundWire Link 0 speakers/headphones**, **deep Standby-DRIPS `s2idle` (`32.14 s / 35 s` + keyboard/lid wake)**, **Hybrid Sleep (`disk=suspend` with `nvidia-drm`)**, and **full S4 Hibernation (both `disk=test_resume` and real cold-boot `disk=reboot` / `systemctl hibernate` through Surface UEFI → GRUB → `initramfs` with live `nvidia-drm` eDP + SoundWire + NVMe)**.
+You can build and install a ready-to-boot **Ubuntu 26.04.1 ARM64 Desktop (GNOME/Wayland)** system — complete with kernel **`7.0.14-slu-n1x`** (all 21 active N1X/Surface patches + Ubuntu 26.04 baseline kernel features including `iptables`/`ip6tables`/`nftables`/conntrack/NAT, containers, WireGuard, AppArmor, `CONFIG_HID_HAPTIC=y`), `slu_n1x_carveout.ko`, patched **`nvidia-open 620.73.04`**, and **dual-boot ARM64 GRUB** alongside Windows Boot Manager — directly from Windows using WSL2 (**no USB stick and no Microsoft Store WSL app required**).
+
+### 1. Prepare Windows, WSL2, & Empty GPT Linux Partition (Elevated PowerShell)
+
+```powershell
+# Enable WSL2 virtualization & install WSL runtime (no Store distro needed)
+bcdedit /set hypervisorlaunchtype auto
+dism /online /enable-feature /featurename:VirtualMachinePlatform /all /norestart
+dism /online /enable-feature /featurename:Microsoft-Windows-Subsystem-Linux /all /norestart
+wsl.exe --install --no-distribution
+
+# If BitLocker is enabled on C:, suspend it before disabling Secure Boot
+manage-bde -protectors -disable C: -RebootCount 0
+
+# Create a GPT Linux filesystem partition in unallocated Disk 0 space (no drive letter)
+# (If you haven't shrunk C: yet, shrink C: first via Disk Management or Resize-Partition.)
+New-Partition -DiskNumber 0 -UseMaximumSize -GptType '{0fc63daf-8483-4772-8e79-3d69d8477de4}'
+```
+
+Reboot once into Surface UEFI (`shutdown /r /fw /t 0`), set **Security → Secure Boot → Disabled**, and boot back into Windows so WSL2 activates.
+
+### 2. Download Sources & Import Ephemeral WSL2 Builder
+
+```powershell
+$work = "C:\Users\$env:USERNAME\github\n1x-ubuntu-src"
+New-Item -ItemType Directory -Path $work -Force | Out-Null
+
+# Official Ubuntu 26.04.1 ARM64 base tarball (~35 MB)
+curl.exe -fL -o "$work\ubuntu-base-26.04.1-base-arm64.tar.gz" `
+  "https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz"
+
+# NVIDIA/NV-Kernels 26.04_linux-nvidia-bos source archive (~264 MB)
+curl.exe -fL -o "$work\nv-kernels-26.04-bos.tar.gz" `
+  "https://github.com/NVIDIA/NV-Kernels/archive/refs/heads/26.04_linux-nvidia-bos.tar.gz"
+
+# Import ephemeral ARM64 WSL2 builder
+New-Item -ItemType Directory -Path "$work\wsl-builder" -Force | Out-Null
+wsl.exe --import slu-n1x-builder "$work\wsl-builder" "$work\ubuntu-base-26.04.1-base-arm64.tar.gz" --version 2
+```
+
+### 3. Build Kernel, Drivers, Ubuntu 26.04 Desktop Rootfs, & Standalone GRUB in WSL2
+
+[`linux-release/build-ubuntu-desktop-in-wsl.sh`](linux-release/build-ubuntu-desktop-in-wsl.sh) compiles `7.0.14-slu-n1x` (with Ubuntu 26.04 baseline features + all 21 active patches), `slu_n1x_carveout.ko`, and patched `nvidia-open 620.73.04`, populates a 10 GiB `ext4` Ubuntu 26.04 Desktop image (`slu-rootfs.img`, which auto-expands online to fill your full Linux partition on first boot via `slu-n1x-resizefs.service`), and stages standalone ARM64 GRUB (`grubaa64.efi`, `grub.cfg`, `vmlinuz`, `initrd.img`) to Windows:
+
+```powershell
+wsl.exe -d slu-n1x-builder -- bash -c "sed -i 's/\r$//' /mnt/c/Users/$env:USERNAME/github/slu-n1x-fw-drivers/linux-release/build-ubuntu-desktop-in-wsl.sh && LINUX_USER=myuser LINUX_PASS='MyPassword' bash /mnt/c/Users/$env:USERNAME/github/slu-n1x-fw-drivers/linux-release/build-ubuntu-desktop-in-wsl.sh"
+```
+
+### 4. Flash the `ext4` Partition & Install Dual-Boot GRUB to the ESP (Elevated PowerShell)
+
+[`linux-release/deploy-ubuntu-and-grub.ps1`](linux-release/deploy-ubuntu-and-grub.ps1) locates the unique Disk 0 GPT Linux partition (`{0fc63daf-8483-4772-8e79-3d69d8477de4}`), flashes `slu-rootfs.img` with write-through + `ext4` superblock/UUID read-back verification (~4 s on NVMe), copies GRUB/kernel/initrd to `\EFI\slu-n1x\`, and registers GRUB ahead of Windows Boot Manager in `{fwbootmgr}` (pass `-OneShot` to test with a one-time `bootsequence` instead):
+
+```powershell
+sudo powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\linux-release\deploy-ubuntu-and-grub.ps1
+```
+
+Reboot to enter the GRUB dual-boot menu (`Ubuntu 26.04 (Linux 7.0.14-slu-n1x)`, `Safe / No NVIDIA`, and `Windows Boot Manager`).
+
+> **Hardware-Validated Gotchas Handled by These Scripts:**
+> - **Do not pass `quiet splash` in `grub.cfg`**: Plymouth holds `simpledrm` from `initramfs` and causes a kernel stack-trace/hang during `nvidia_drm` modesetting handover. Booting with `console=tty0 fbcon=font:TER16x32` boots cleanly straight into GDM3/Wayland.
+> - **Use `exit` (not `chainloader`) for Windows Boot Manager in GRUB**: Surface Laptop Ultra's ARM64 UEFI returns `unknown error` on GRUB `chainloader` of `bootmgfw.efi`; `exit` cleanly falls through to `{bootmgr}` in `{fwbootmgr}` `displayorder`.
+> - **Ubuntu 26 baseline Kconfig fixes on `NV-Kernels` 7.0**: Enabling AppArmor requires `CONFIG_SECURITY_NETWORK=y` + `CONFIG_NETWORK_SECMARK=y`; IPv6 must be built-in (`CONFIG_IPV6=y`, not `=m`) to avoid a `rt6_uncached_list_flush_dev` header collision; unused `CONFIG_DRM_MEDIATEK` and `CONFIG_DRM_V3D` must be disabled.
+> - **Dynamic GPU carveout sizing**: `slu_n1x_carveout.ko` reads UEFI's `IORT` RMR table dynamically at boot (validated on both 16 GiB and 32 GiB carveout SKUs).
+
+---
+
+## Full Bring-Up Guide, Patch Manifest & Automated S4 Test Suite (`linux-release/`)
+
+- **[linux-release/README.md](linux-release/README.md)** — **Complete, hardware-validated bring-up guide** covering all 23 patch files (`0001`–`0023`), [`build-in-wsl.sh`](linux-release/build-in-wsl.sh) (headless bring-up + automated `s2idle`/Hybrid-Sleep/S4-Hibernation test image), ALSA SoundWire speaker/headphone routing, and critical bring-up lessons from Boots #1–#25.
 
 ## Linux Driver Development & Architecture Guides (`docs/`)
 
