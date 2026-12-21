@@ -25,9 +25,9 @@ Validated directly on real hardware (`Microsoft Surface Laptop Ultra`, UEFI `8.5
 
 ---
 
-## 2. Package Layout & Complete Patch Manifest (`patches/0001`–`0033`)
+## 2. Package Layout & Complete Patch Manifest (`patches/0001`–`0034`)
 
-All 30 active kernel patches (`0001`–`0010`, `0012`–`0016`, `0018`–`0029`, `0031`–`0033`) and both NVIDIA patches (`0017`, `0030`) are verified to apply with **`patch -p1 --fuzz=0`** against clean upstream `NV-Kernels` (`26.04_linux-nvidia-bos`) and `/usr/src/nvidia-620.73.04`.
+All 31 active kernel patches (`0001`–`0010`, `0012`–`0016`, `0018`–`0029`, `0031`–`0034`) and both NVIDIA patches (`0017`, `0030`) are verified to apply with **`patch -p1 --fuzz=0`** against clean upstream `NV-Kernels` (`26.04_linux-nvidia-bos`) and `/usr/src/nvidia-620.73.04`.
 
 ```text
 linux-release/
@@ -49,7 +49,7 @@ linux-release/
 │   ├── install.sh                     # Idempotent installer (live Ubuntu & --root chroot)
 │   ├── data/                          # .desktop launcher, SVG icon, D-Bus/Polkit/systemd/sleep-restore assets
 │   └── slu_surface/                   # hardware.py, config.py, daemon.py, curve_editor.py, app.py
-└── patches/                           # 33 kernel + NVIDIA open module patch files (32 active, all verified zero-fuzz)
+└── patches/                           # 34 kernel + NVIDIA open module patch files (33 active, all verified zero-fuzz)
 ```
 
 ### Kernel Patches (applied to `NVIDIA/NV-Kernels` branch `26.04_linux-nvidia-bos`)
@@ -84,6 +84,7 @@ linux-release/
 | `0031` | `drivers/thunderbolt/*`, `drivers/soc/mediatek/power_wrap/power_wrap.c`, `include/linux/thunderbolt.h`, `include/linux/soc/mediatek/mtk-pwrap.h` | Adds `thunderbolt_platform.ko` (`ACPI0015` / `NVDA8100`) for NVIDIA N1X USB4 host routers, keeps SSPM USB4 resources powered by default on N1X laptops, reports SMMU DMA protection, holds tunneled Root Ports (`10de:22cf`) in `D0` during active PCIe tunnels, and preserves active tunnels across `s2idle` |
 | `0032` | `drivers/usb/typec/ucsi/*` | Adds `ucsi_surface_hid.ko` (`045e:0c97`, 49-byte Feature Report `0x32` + 3-byte Input Report `0x32` doorbell triggering `GET_REPORT` CCI readback) for Surface SAM Type-C UCSI port status (`/sys/class/typec/port0..2`) and notifications |
 | `0033` | `drivers/soc/mediatek/*` | Adds `mtk-scp-acpi` (`NVDA8200` `\_SB_.SCP0`) at `subsys_initcall` to service outbound SCP mailbox interrupts, perform non-exclusive IPC wake/sleep handshakes, and forward optional EFI sensor calibration variables |
+| `0034` | `arch/arm64/kvm/*`, `arch/arm64/include/uapi/asm/kvm.h`, `include/kvm/arm_arch_timer.h` | Adds opt-in per-VM KVM virtual counter/timer frequency scaling (`KVM_ARM_VCPU_TIMER_FREQ`) so ARM64 guests expecting non-1 GHz timebases (e.g. 24 MHz macOS `vmapple`) run with accurate timers and zero overhead for unscaled VMs |
 
 ### Out-of-Tree NVIDIA Open Module Patch (`nvidia-kernel-source-620-open` `620.73.04`)
 
@@ -155,7 +156,7 @@ wsl --import slu-n1x-builder "$work\wsl-builder" "$work\ubuntu-base-26.04.1-base
 [`build-in-wsl.sh`](build-in-wsl.sh) automates the entire Linux build inside `slu-n1x-builder`:
 
 1. Installs ARM64 toolchain (`gcc`, `make`, `bc`, `bison`, `flex`, `libssl-dev`, `libelf-dev`, `python3`, `cpio`, `e2fsprogs`, `grub-efi-arm64-bin`, `initramfs-tools`, `nvidia-kernel-source-620-open`, `nvidia-firmware-620-620.73.04`).
-2. Extracts `nv-kernels-26.04-bos.tar.gz`, applies all 30 active kernel patches `0001`–`0033` (skipping superseded `0011`; `0005` already includes the `Microsoft Surface Laptop Ultra` DMI entry), and configures the kernel:
+2. Extracts `nv-kernels-26.04-bos.tar.gz`, applies all 31 active kernel patches `0001`–`0034` (skipping superseded `0011`; `0005` already includes the `Microsoft Surface Laptop Ultra` DMI entry), and configures the kernel:
    - `CONFIG_LOCALVERSION="-slu-n1x"`, `CONFIG_ARM64_4K_PAGES=y`, `CONFIG_DEVICE_PRIVATE=y`
    - `CONFIG_PINCTRL_MT8901=y`, `CONFIG_MTK_SSPM_CI=y`, `CONFIG_MTK_POWER_WRAP=y`, `CONFIG_I2C_MT65XX=y`, `CONFIG_I2C_HID_ACPI=y`, `CONFIG_SERIAL_8250_MT6577=y`, `CONFIG_USB_XHCI_MTK=y`
    - `CONFIG_SURFACE_PLATFORMS=y`, `CONFIG_SURFACE_AGGREGATOR=m`, `CONFIG_SURFACE_AGGREGATOR_BUS=y`, `CONFIG_SURFACE_AGGREGATOR_REGISTRY=m`, `CONFIG_SURFACE_AGGREGATOR_HUB=m`, `CONFIG_BATTERY_SURFACE=m`, `CONFIG_CHARGER_SURFACE=m`, `CONFIG_SENSORS_SURFACE_FAN=m`, `CONFIG_SENSORS_SURFACE_TEMP=m`, `CONFIG_SURFACE_HID=m`, `CONFIG_SURFACE_KBD=m`, `CONFIG_SURFACE_PLATFORM_PROFILE=m`

@@ -70,7 +70,7 @@ apt-get install -y -qq --no-install-recommends \
     grub-efi-arm64-bin \
     nvidia-kernel-source-620-open nvidia-firmware-620-620.73.04
 
-echo "=== [2/9] Extracting NVIDIA/NV-Kernels (26.04_linux-nvidia-bos) & applying patches 0001-0033 ==="
+echo "=== [2/9] Extracting NVIDIA/NV-Kernels (26.04_linux-nvidia-bos) & applying patches 0001-0034 ==="
 mkdir -p "${BUILD_ROOT}" "${MNT}" "${STAGE}"
 if [ ! -d "${KSRC}/drivers" ]; then
     rm -rf "${KSRC}"
@@ -79,7 +79,7 @@ if [ ! -d "${KSRC}/drivers" ]; then
 fi
 
 cd "${KSRC}"
-for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33}-*.patch; do
+for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33,34}-*.patch; do
     [ -f "$p" ] || continue
     echo "Applying $(basename "$p")..."
     if ! patch -p1 -R --dry-run -f < "$p" >/dev/null 2>&1; then
@@ -605,6 +605,7 @@ for sym in \
     CONFIG_NETFILTER=y \
     CONFIG_HID_HAPTIC=y \
     CONFIG_IPV6=y \
+    CONFIG_KVM=y \
     CONFIG_SND_HDA_ACPI=m \
     CONFIG_SPI_HID_ACPI=m \
     CONFIG_USB4_PLATFORM_NHI=m \

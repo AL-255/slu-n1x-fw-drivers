@@ -1,0 +1,396 @@
+From: SLU N1X macOS KVM <yukidama@slu-n1x>
+Subject: [PATCH] KVM: arm64: Support per-VM virtual counter/timer frequency scaling
+
+ARMv8.6/v9 hosts (such as NVIDIA N1X / Cortex-X925+A725) run the generic
+timer at 1 GHz, whereas ARM64 macOS guests (vmapple) expect Apple Silicon's
+24 MHz timebase and compile-time hardcode 3/125 and 125/3 conversions into
+sealed userspace libraries (libswift_Concurrency.dylib, libdispatch.dylib).
+When CNTVCT_EL0 runs at 1 GHz, Swift Task.sleep / ContinuousClock deadlines
+convert to values 41.67x in the past and spin all vCPUs at 100% when idle.
+
+Add an opt-in per-VM vCPU timer device attribute KVM_ARM_VCPU_TIMER_FREQ (4)
+under KVM_ARM_VCPU_TIMER_CTRL accepting a u64 guest frequency in Hz (0 or
+host frequency disables scaling with zero overhead). When enabled:
+
+- CNTHCTL_EL2.{EL1TVCT,EL1TVT} trap EL0/EL1 virtual counter and timer
+  register accesses to EL2.
+- CNTVCT_EL0 / CNTVCTSS_EL0 reads are served directly in the VHE/nVHE hyp
+  fast path (kvm_handle_cntxct) scaled by (guest_freq / host_freq) using
+  overflow-free 64-bit arithmetic (no __udivti3).
+- CNTV_TVAL_EL0 / CNTV_CVAL_EL0 writes are ceiling-scaled and saturated
+  into real host ticks in the hardware comparator, preserving native
+  hardware timer IRQ delivery, WFI hrtimer blocking, and full 32-bit
+  signed TVAL range.
+
+Non-scaled VMs are completely unaffected.
+---
+diff --git a/arch/arm64/include/uapi/asm/kvm.h b/arch/arm64/include/uapi/asm/kvm.h
+--- a/arch/arm64/include/uapi/asm/kvm.h
++++ b/arch/arm64/include/uapi/asm/kvm.h
+@@ -441,6 +441,7 @@
+ #define   KVM_ARM_VCPU_TIMER_IRQ_PTIMER		1
+ #define   KVM_ARM_VCPU_TIMER_IRQ_HVTIMER	2
+ #define   KVM_ARM_VCPU_TIMER_IRQ_HPTIMER	3
++#define   KVM_ARM_VCPU_TIMER_FREQ		4
+ #define KVM_ARM_VCPU_PVTIME_CTRL	2
+ #define   KVM_ARM_VCPU_PVTIME_IPA	0
+ 
+diff --git a/include/kvm/arm_arch_timer.h b/include/kvm/arm_arch_timer.h
+--- a/include/kvm/arm_arch_timer.h
++++ b/include/kvm/arm_arch_timer.h
+@@ -46,6 +46,17 @@
+ 	/* Offset applied to the physical timer/counter */
+ 	u64	poffset;
+ 
++	/*
++	 * Optional virtual counter/timer frequency scaling (opt-in via
++	 * KVM_ARM_VCPU_TIMER_FREQ). When scale_num != 0, guest EL0/EL1
++	 * virtual counter reads return (raw * scale_num) / scale_den and
++	 * virtual timer deadlines are scaled back to host ticks via
++	 * (guest * scale_den) / scale_num.
++	 */
++	u32	guest_freq;
++	u32	scale_num;
++	u32	scale_den;
++
+ 	/* The PPI for each timer, global to the VM */
+ 	u8	ppi[NR_KVM_TIMERS];
+ };
+@@ -201,4 +212,53 @@
+ 	return hw > now ? hw : U64_MAX;
+ }
+ 
++/*
++ * Overflow-free (val * num) / den using 64-bit arithmetic only (no __udivti3
++ * libcall), safe in both VHE and nVHE hyp contexts. Assumes num, den <= U32_MAX.
++ */
++static __always_inline u64 kvm_timer_scale_u64(u64 val, u32 num, u32 den)
++{
++	u64 q = val / den;
++	u64 r = val % den;
++
++	return q * num + (r * num) / den;
++}
++
++/*
++ * Ceiling-rounded, saturating (val * num) / den for converting guest timer
++ * compare values into host hardware ticks so the timer never fires early and
++ * UINT64_MAX-style sentinel deadlines saturate instead of wrapping.
++ */
++static __always_inline u64 kvm_timer_scale_u64_ceil_sat(u64 val, u32 num, u32 den)
++{
++	u64 q = val / den;
++	u64 r = val % den;
++	u64 rem = (r * num + (den - 1)) / den;
++
++	if (num && q > (U64_MAX - rem) / num)
++		return U64_MAX;
++
++	return q * num + rem;
++}
++
++/*
++ * Convert a signed 32-bit guest TVAL delta into signed 64-bit host ticks,
++ * rounding positive delays up so the interrupt never fires before the target
++ * scaled counter tick is reached.
++ */
++static __always_inline s64 kvm_timer_scale_s32_ceil(s32 val, u32 num, u32 den)
++{
++	if (val >= 0) {
++		u64 mag = (u64)val;
++		u64 q = mag / den;
++		u64 r = mag % den;
++
++		return (s64)(q * num + (r * num + (den - 1)) / den);
++	} else {
++		u64 mag = (u64)(-(s64)val);
++
++		return -(s64)kvm_timer_scale_u64(mag, num, den);
++	}
++}
++
+ #endif
+diff --git a/arch/arm64/kvm/hyp/include/hyp/switch.h b/arch/arm64/kvm/hyp/include/hyp/switch.h
+--- a/arch/arm64/kvm/hyp/include/hyp/switch.h
++++ b/arch/arm64/kvm/hyp/include/hyp/switch.h
+@@ -748,6 +748,15 @@
+ 
+ 	val = compute_counter_value(ctxt);
+ 
++	if (ctxt == vcpu_vtimer(vcpu)) {
++		struct arch_timer_vm_data *td =
++			&kern_hyp_va(vcpu->kvm)->arch.timer_data;
++
++		if (unlikely(td->scale_num))
++			val = kvm_timer_scale_u64(val, td->scale_num,
++						  td->scale_den);
++	}
++
+ 	vcpu_set_reg(vcpu, kvm_vcpu_sys_get_rt(vcpu), val);
+ 	__kvm_skip_instr(vcpu);
+ 	return true;
+diff --git a/arch/arm64/kvm/hyp/nvhe/timer-sr.c b/arch/arm64/kvm/hyp/nvhe/timer-sr.c
+--- a/arch/arm64/kvm/hyp/nvhe/timer-sr.c
++++ b/arch/arm64/kvm/hyp/nvhe/timer-sr.c
+@@ -63,7 +63,8 @@
+ 	 * Trap the virtual counter/timer if we have a broken cntvoff
+ 	 * implementation.
+ 	 */
+-	if (has_broken_cntvoff())
++	if (has_broken_cntvoff() ||
++	    kern_hyp_va(vcpu->kvm)->arch.timer_data.scale_num)
+ 		set |= CNTHCTL_EL1TVT | CNTHCTL_EL1TVCT;
+ 
+ 	sysreg_clear_set(cnthctl_el2, clr, set);
+diff --git a/arch/arm64/kvm/arch_timer.c b/arch/arm64/kvm/arch_timer.c
+--- a/arch/arm64/kvm/arch_timer.c
++++ b/arch/arm64/kvm/arch_timer.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/cpu.h>
++#include <linux/gcd.h>
+ #include <linux/kvm.h>
+ #include <linux/kvm_host.h>
+ #include <linux/interrupt.h>
+@@ -271,6 +272,13 @@
+ 	struct arch_timer_context *ctx;
+ 
+ 	ctx = is_hyp_ctxt(vcpu) ? vcpu_hvtimer(vcpu) : vcpu_vtimer(vcpu);
++	if (ctx == vcpu_vtimer(vcpu)) {
++		struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++
++		if (unlikely(td->scale_num))
++			val = kvm_timer_scale_u64_ceil_sat(val, td->scale_den,
++							   td->scale_num);
++	}
+ 
+ 	return kvm_counter_compute_delta(ctx, val);
+ }
+@@ -809,6 +817,10 @@
+ 	if (has_broken_cntvoff() && timer_get_offset(map->direct_vtimer))
+ 		tvt = tvc = true;
+ 
++	if (vcpu->kvm->arch.timer_data.scale_num &&
++	    map->direct_vtimer == vcpu_vtimer(vcpu))
++		tvt = tvc = true;
++
+ 	/*
+ 	 * Apply the enable bits that the guest hypervisor has requested for
+ 	 * its own guest. We can only add traps that wouldn't have been set
+@@ -1134,12 +1146,24 @@
+ 			      struct arch_timer_context *timer,
+ 			      enum kvm_arch_timer_regs treg)
+ {
++	struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++	bool scaled = (timer == vcpu_vtimer(vcpu)) && unlikely(td->scale_num);
+ 	u64 val;
+ 
+ 	switch (treg) {
+ 	case TIMER_REG_TVAL:
+-		val = timer_get_cval(timer) - kvm_phys_timer_read() + timer_get_offset(timer);
+-		val = lower_32_bits(val);
++		if (scaled) {
++			u64 now = kvm_phys_timer_read() - timer_get_offset(timer);
++			u64 cval_g = kvm_timer_scale_u64(timer_get_cval(timer),
++							 td->scale_num,
++							 td->scale_den);
++			u64 now_g = kvm_timer_scale_u64(now, td->scale_num,
++							td->scale_den);
++			val = lower_32_bits(cval_g - now_g);
++		} else {
++			val = timer_get_cval(timer) - kvm_phys_timer_read() + timer_get_offset(timer);
++			val = lower_32_bits(val);
++		}
+ 		break;
+ 
+ 	case TIMER_REG_CTL:
+@@ -1148,10 +1172,16 @@
+ 
+ 	case TIMER_REG_CVAL:
+ 		val = timer_get_cval(timer);
++		if (scaled)
++			val = kvm_timer_scale_u64(val, td->scale_num,
++						  td->scale_den);
+ 		break;
+ 
+ 	case TIMER_REG_CNT:
+ 		val = kvm_phys_timer_read() - timer_get_offset(timer);
++		if (scaled)
++			val = kvm_timer_scale_u64(val, td->scale_num,
++						  td->scale_den);
+ 		break;
+ 
+ 	case TIMER_REG_VOFF:
+@@ -1195,9 +1225,28 @@
+ 				enum kvm_arch_timer_regs treg,
+ 				u64 val)
+ {
++	struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++	bool scaled = (timer == vcpu_vtimer(vcpu)) && unlikely(td->scale_num);
++
+ 	switch (treg) {
+ 	case TIMER_REG_TVAL:
+-		timer_set_cval(timer, kvm_phys_timer_read() - timer_get_offset(timer) + (s32)val);
++		if (scaled) {
++			u64 now = kvm_phys_timer_read() - timer_get_offset(timer);
++			s64 delta = kvm_timer_scale_s32_ceil((s32)val,
++							     td->scale_den,
++							     td->scale_num);
++			u64 cval;
++
++			if (delta >= 0 && (u64)delta > U64_MAX - now)
++				cval = U64_MAX;
++			else if (delta < 0 && (u64)(-delta) > now)
++				cval = 0;
++			else
++				cval = now + delta;
++			timer_set_cval(timer, cval);
++		} else {
++			timer_set_cval(timer, kvm_phys_timer_read() - timer_get_offset(timer) + (s32)val);
++		}
+ 		break;
+ 
+ 	case TIMER_REG_CTL:
+@@ -1205,6 +1254,9 @@
+ 		break;
+ 
+ 	case TIMER_REG_CVAL:
++		if (scaled)
++			val = kvm_timer_scale_u64_ceil_sat(val, td->scale_den,
++							   td->scale_num);
+ 		timer_set_cval(timer, val);
+ 		break;
+ 
+@@ -1589,11 +1641,59 @@
+ 		sysreg_clear_set(cnthctl_el2, 0, CNTHCTL_ECV);
+ }
+ 
++static int kvm_arm_timer_set_freq(struct kvm_vcpu *vcpu, u64 __user *uaddr)
++{
++	struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++	u64 freq;
++	u32 host_freq;
++	int ret = 0;
++
++	if (get_user(freq, uaddr))
++		return -EFAULT;
++
++	if (freq > U32_MAX)
++		return -EINVAL;
++
++	host_freq = arch_timer_get_cntfrq();
++	if (!host_freq)
++		return -EINVAL;
++
++	mutex_lock(&vcpu->kvm->arch.config_lock);
++
++	if (test_bit(KVM_ARCH_FLAG_TIMER_PPIS_IMMUTABLE,
++		     &vcpu->kvm->arch.flags)) {
++		if ((u32)freq != td->guest_freq)
++			ret = -EBUSY;
++		goto out;
++	}
++
++	if (!freq || freq == host_freq) {
++		td->guest_freq = 0;
++		td->scale_num = 0;
++		td->scale_den = 0;
++	} else {
++		unsigned long g = gcd((unsigned long)freq,
++				      (unsigned long)host_freq);
++
++		td->guest_freq = (u32)freq;
++		td->scale_num = (u32)(freq / g);
++		td->scale_den = (u32)(host_freq / g);
++	}
++
++out:
++	mutex_unlock(&vcpu->kvm->arch.config_lock);
++	return ret;
++}
++
+ int kvm_arm_timer_set_attr(struct kvm_vcpu *vcpu, struct kvm_device_attr *attr)
+ {
+ 	int __user *uaddr = (int __user *)(long)attr->addr;
+ 	int irq, idx, ret = 0;
+ 
++	if (attr->attr == KVM_ARM_VCPU_TIMER_FREQ)
++		return kvm_arm_timer_set_freq(vcpu,
++					      (u64 __user *)(long)attr->addr);
++
+ 	if (!irqchip_in_kernel(vcpu->kvm))
+ 		return -EINVAL;
+ 
+@@ -1647,6 +1747,13 @@
+ 	struct arch_timer_context *timer;
+ 	int irq;
+ 
++	if (attr->attr == KVM_ARM_VCPU_TIMER_FREQ) {
++		u32 freq = vcpu->kvm->arch.timer_data.guest_freq;
++		u64 out_freq = freq ? freq : arch_timer_get_cntfrq();
++
++		return put_user(out_freq, (u64 __user *)(long)attr->addr);
++	}
++
+ 	switch (attr->attr) {
+ 	case KVM_ARM_VCPU_TIMER_IRQ_VTIMER:
+ 		timer = vcpu_vtimer(vcpu);
+@@ -1675,6 +1782,7 @@
+ 	case KVM_ARM_VCPU_TIMER_IRQ_PTIMER:
+ 	case KVM_ARM_VCPU_TIMER_IRQ_HVTIMER:
+ 	case KVM_ARM_VCPU_TIMER_IRQ_HPTIMER:
++	case KVM_ARM_VCPU_TIMER_FREQ:
+ 		return 0;
+ 	}
+ 
+diff --git a/arch/arm64/kvm/sys_regs.c b/arch/arm64/kvm/sys_regs.c
+--- a/arch/arm64/kvm/sys_regs.c
++++ b/arch/arm64/kvm/sys_regs.c
+@@ -1622,9 +1622,23 @@
+ 		val &= ~ARCH_TIMER_CTRL_IT_STAT;
+ 		break;
+ 	case SYS_CNTVCT_EL0:
+-		if (!test_bit(KVM_ARCH_FLAG_VM_COUNTER_OFFSET, &vcpu->kvm->arch.flags))
++		if (!test_bit(KVM_ARCH_FLAG_VM_COUNTER_OFFSET, &vcpu->kvm->arch.flags)) {
++			struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++
++			if (unlikely(td->scale_num))
++				val = kvm_timer_scale_u64_ceil_sat(val, td->scale_den,
++								   td->scale_num);
+ 			timer_set_offset(vcpu_vtimer(vcpu), kvm_phys_timer_read() - val);
++		}
+ 		return 0;
++	case SYS_CNTV_CVAL_EL0:
++		if (unlikely(vcpu->kvm->arch.timer_data.scale_num)) {
++			struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++
++			val = kvm_timer_scale_u64_ceil_sat(val, td->scale_den,
++							   td->scale_num);
++		}
++		break;
+ 	case SYS_CNTPCT_EL0:
+ 		if (!test_bit(KVM_ARCH_FLAG_VM_COUNTER_OFFSET, &vcpu->kvm->arch.flags))
+ 			timer_set_offset(vcpu_ptimer(vcpu), kvm_phys_timer_read() - val);
+@@ -1642,6 +1656,21 @@
+ 	switch (reg_to_encoding(rd)) {
+ 	case SYS_CNTVCT_EL0:
+ 		*val = kvm_phys_timer_read() - timer_get_offset(vcpu_vtimer(vcpu));
++		if (unlikely(vcpu->kvm->arch.timer_data.scale_num)) {
++			struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++
++			*val = kvm_timer_scale_u64(*val, td->scale_num,
++						   td->scale_den);
++		}
++		break;
++	case SYS_CNTV_CVAL_EL0:
++		*val = __vcpu_sys_reg(vcpu, rd->reg);
++		if (unlikely(vcpu->kvm->arch.timer_data.scale_num)) {
++			struct arch_timer_vm_data *td = &vcpu->kvm->arch.timer_data;
++
++			*val = kvm_timer_scale_u64(*val, td->scale_num,
++						   td->scale_den);
++		}
+ 		break;
+ 	case SYS_CNTPCT_EL0:
+ 		*val = kvm_phys_timer_read() - timer_get_offset(vcpu_ptimer(vcpu));

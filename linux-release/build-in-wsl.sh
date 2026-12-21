@@ -69,7 +69,7 @@ if [ ! -d "${KSRC}/drivers" ]; then
 fi
 
 cd "${KSRC}"
-for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33}-*.patch; do
+for p in "${REPO}"/linux-release/patches/00{01,02,03,04,05,06,07,08,09,10,12,13,14,15,16,18,19,20,21,22,23,24,25,26,27,28,29,31,32,33,34}-*.patch; do
     [ -f "$p" ] || continue
     echo "Applying $(basename "$p")..."
     patch -p1 --fuzz=0 --forward --batch --dry-run < "$p" >/dev/null 2>&1 && patch -p1 --fuzz=0 --forward --batch < "$p" || \
